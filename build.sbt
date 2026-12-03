@@ -19,6 +19,10 @@ ThisBuild / developers := List(
 ThisBuild / evictionErrorLevel := Level.Warn
 ThisBuild / scalafixDependencies += Libraries.scalafixRules
 
+// sbt-git (pulled in by sbt-ci-release) reads HEAD/branch through JGit by default, which cannot open
+// linked `git worktree` checkouts. Shell out to the git CLI for read-only operations instead.
+useReadableConsoleGit
+
 // ===== Unified Versioning System =====
 // See VERSIONING.md for complete documentation
 //
@@ -111,8 +115,11 @@ bloopExportJarClassifiers in Global := Some(Set("sources"))
 
 lazy val commonSettings = Seq(
   scalacOptions ++= List("-Ymacro-annotations", "-Yrangepos", "-Wconf:cat=unused:info", "-language:reflectiveCalls"),
-  scalafmtOnCompile := true,
-  scalafixOnCompile := true,
+  // On-compile rewrites are a local dev convenience only. In CI they silently repair
+  // the workspace before *Check tasks run (making them pass vacuously) and dirty the
+  // git tree, which shifts the dynver-derived version mid-publish.
+  scalafmtOnCompile := !sys.env.contains("CI"),
+  scalafixOnCompile := !sys.env.contains("CI"),
   resolvers ++= List(
     Resolver.sonatypeRepo("snapshots")
   )
@@ -307,7 +314,7 @@ lazy val shared = (project in file("modules/shared"))
       Libraries.fs2DataCsv,
       Libraries.fs2DataCsvGeneric,
       Libraries.log4cats,
-      Libraries.logback % Runtime,
+      Libraries.logback,
       Libraries.logstashLogbackEncoder % Runtime,
       Libraries.mapref,
       Libraries.scaffeine,
@@ -452,7 +459,7 @@ lazy val rosetta = (project in file("modules/rosetta"))
 lazy val dagL1 = (project in file("modules/dag-l1"))
   .enablePlugins(AshScriptPlugin)
   .enablePlugins(JavaAppPackaging)
-  .dependsOn(kernel, shared % "compile->compile;test->test", nodeShared, testShared % Test)
+  .dependsOn(kernel, shared % "compile->compile;test->test", nodeShared % "compile->compile;test->test", testShared % Test)
   .configs(IntegrationTest)
   .settings(
     name := "tessellation-dag-l1",
@@ -588,7 +595,7 @@ lazy val dagL0 = (project in file("modules/dag-l0"))
   )
 
 lazy val currencyL1 = (project in file("modules/currency-l1"))
-  .dependsOn(dagL1, shared % "compile->compile;test->test", testShared % Test, nodeShared)
+  .dependsOn(dagL1, shared % "compile->compile;test->test", testShared % Test, nodeShared % "compile->compile;test->test")
   .settings(
     name := "tessellation-currency-l1",
     Defaults.itSettings,

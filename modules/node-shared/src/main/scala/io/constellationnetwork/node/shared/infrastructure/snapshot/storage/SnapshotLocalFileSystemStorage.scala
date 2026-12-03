@@ -1,9 +1,14 @@
 package io.constellationnetwork.node.shared.infrastructure.snapshot.storage
 
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.{Files => JFiles, _}
+import java.util.Arrays
+
 import cats.Applicative
 import cats.effect.Async
 import cats.syntax.all._
 
+import scala.jdk.CollectionConverters._
 import scala.util.control.NoStackTrace
 
 import io.constellationnetwork.currency.schema.currency.{CurrencyIncrementalSnapshot, CurrencyIncrementalSnapshotV1}
@@ -11,6 +16,7 @@ import io.constellationnetwork.ext.crypto._
 import io.constellationnetwork.json.JsonSerializer
 import io.constellationnetwork.kryo.KryoSerializer
 import io.constellationnetwork.node.shared.infrastructure.snapshot.storage.SnapshotLocalFileSystemStorage.UnableToPersistSnapshot
+import io.constellationnetwork.node.shared.infrastructure.storage.CrashSafeAtomicFileWriter
 import io.constellationnetwork.schema._
 import io.constellationnetwork.schema.snapshot.Snapshot
 import io.constellationnetwork.security.hash.Hash
@@ -44,15 +50,27 @@ abstract class SnapshotLocalFileSystemStorage[
     val ordinalName = toOrdinalName(snapshot.value)
 
     toHashName(snapshot.value).flatMap { hashName =>
+      def replaceBody: F[Unit] =
+        JsonSerializer[F].serialize(snapshot).flatMap(atomicReplace(hashName, _))
+
       (exists(ordinalName), exists(hashName)).flatMapN { (ordinalExists, hashExists) =>
         for {
           _ <- UnableToPersistSnapshot(ordinalName, hashName, hashExists).raiseError[F, Unit].whenA(ordinalExists)
-          _ <- hashExists
-            .pure[F]
-            .ifM(
-              logger.warn(s"Snapshot hash file $hashName exists but ordinal missing; linking to $ordinalName"),
-              write(hashName, snapshot)
-            )
+          _ <-
+            if (hashExists)
+              read(hashName).flatMap { existing =>
+                existing.filter(_.ordinal === snapshot.ordinal).traverse(value => toHashName(value.value)).flatMap {
+                  case Some(existingHashName) if existingHashName === hashName =>
+                    // Preserve ordinary same-value idempotency, including a different valid proof envelope.
+                    logger.warn(s"Verified snapshot hash file $hashName exists but ordinal missing; linking to $ordinalName")
+                  case _ =>
+                    // Existence alone is insufficient after a historical torn write. Replace the inode
+                    // atomically before publishing its ordinal link, leaving unrelated objects untouched.
+                    logger.warn(s"Replacing unreadable or mismatched snapshot hash file $hashName before linking to $ordinalName") >>
+                      replaceBody
+                }
+              }
+            else replaceBody
           _ <- link(hashName, ordinalName)
         } yield ()
       }
@@ -63,6 +81,48 @@ abstract class SnapshotLocalFileSystemStorage[
     val ordinalName = toOrdinalName(snapshot.value)
 
     write(ordinalName, snapshot)
+  }
+
+  /** Atomically replace both persisted snapshot indexes with the exact validated recovery envelope. A crash between the two independent
+    * atomic replacements is repaired by rerunning recovery before consensus starts.
+    */
+  def replaceForRecovery(snapshot: Signed[S])(implicit hasher: Hasher[F]): F[Unit] =
+    for {
+      bytes <- JsonSerializer[F].serialize(snapshot)
+      hashName <- toHashName(snapshot.value)
+      ordinalName = toOrdinalName(snapshot.value)
+      previousHashName <- read(snapshot.ordinal).flatMap(_.traverse(previous => toHashName(previous.value)))
+      _ <- atomicReplace(hashName, bytes)
+      // Remove the conflicting hash identified by the old ordinal index.
+      // Other unreachable hashes need not be enumerated or deleted. Do this
+      // after the new hash is durable but before replacing the ordinal:
+      // if the process crashes here, the old ordinal still identifies the
+      // cleanup target and a retry converges.
+      _ <- previousHashName.filterNot(_ === hashName).traverse_(delete)
+      _ <- previousHashName.filterNot(_ === hashName).traverse_ { previous =>
+        exists(previous).flatMap(
+          Async[F].raiseWhen(_)(
+            new IllegalStateException(s"Recovery abandoned-hash cleanup failed: $previous")
+          )
+        )
+      }
+      _ <- atomicReplace(ordinalName, bytes)
+      hashBytes <- readBytes(hashName).flatMap(
+        _.liftTo[F](new IllegalStateException(s"Recovery hash index missing after replace: $hashName"))
+      )
+      ordinalBytes <- readBytes(ordinalName).flatMap(
+        _.liftTo[F](new IllegalStateException(s"Recovery ordinal index missing after replace: $ordinalName"))
+      )
+      _ <- Async[F].raiseUnless(Arrays.equals(bytes, hashBytes) && Arrays.equals(bytes, ordinalBytes))(
+        new IllegalStateException(s"Recovery snapshot exact disk readback failed ordinal=${snapshot.ordinal}")
+      )
+    } yield ()
+
+  private def atomicReplace(fileName: String, bytes: Array[Byte]): F[Unit] = {
+    val target = path.toNioPath.resolve(fileName)
+    val parent = Path.fromNioPath(target.getParent)
+
+    CrashSafeAtomicFileWriter.make[F](parent).flatMap(_.write(target.getFileName.toString, bytes))
   }
 
   def read(ordinal: SnapshotOrdinal): F[Option[Signed[S]]] =
@@ -76,6 +136,101 @@ abstract class SnapshotLocalFileSystemStorage[
 
   def exists(hash: Hash): F[Boolean] =
     exists(toHashName(hash))
+
+  /** Prove that the ordinal and content-addressed indexes identify the same snapshot, repairing only the torn-write case where the
+    * content-addressed file is valid but its ordinal hardlink is absent.
+    *
+    * Snapshot persistence is intentionally two-indexed: `hash/.../<hash>` owns the bytes and `ordinal/.../<ordinal>` is a hardlink. A
+    * process stop between moving the bytes under the hash and creating the hardlink leaves `exists(hash) == true` while `read(ordinal) ==
+    * None`. Treating the hash path alone as a replay anchor then stops a backward chain walk at an anchor that forward replay cannot read.
+    *
+    * This repair is deliberately narrow:
+    *   - the decoded snapshot must carry `expectedOrdinal`;
+    *   - hashing those bytes must produce `expectedHash`;
+    *   - an occupied ordinal is never overwritten here (fork replacement remains the validated download replay's job);
+    *   - the new hardlink is read back and re-verified before the result is reported usable.
+    *
+    * No snapshot bytes are synthesized or accepted by this helper. Callers remain responsible for their normal signature, checkpoint, and
+    * state-proof validation before using the snapshot as consensus/application state.
+    */
+  def ensureOrdinalLink(expectedHash: Hash, expectedOrdinal: SnapshotOrdinal)(
+    implicit hasher: Hasher[F]
+  ): F[SnapshotLocalFileSystemStorage.OrdinalLinkStatus] = {
+    import SnapshotLocalFileSystemStorage.OrdinalLinkStatus
+
+    def identify(snapshot: Signed[S]): F[(SnapshotOrdinal, Hash)] =
+      snapshot.toHashed.map(hashed => (hashed.ordinal, hashed.hash))
+
+    def exact(snapshot: Signed[S]): F[Boolean] =
+      identify(snapshot).map { case (ordinal, hash) => ordinal === expectedOrdinal && hash === expectedHash }
+
+    read(expectedOrdinal).flatMap {
+      case Some(snapshot) =>
+        identify(snapshot).flatMap {
+          case (ordinal, hash) if ordinal === expectedOrdinal && hash === expectedHash =>
+            read(expectedHash).flatMap {
+              case Some(hashSnapshot) =>
+                identify(hashSnapshot).map {
+                  case (hashOrdinal, hashValue) if hashOrdinal === expectedOrdinal && hashValue === expectedHash =>
+                    OrdinalLinkStatus.Linked
+                  case (hashOrdinal, hashValue) => OrdinalLinkStatus.HashContentMismatch(hashOrdinal, hashValue)
+                }
+              case None =>
+                exists(expectedHash).map {
+                  case true  => OrdinalLinkStatus.HashUnreadable
+                  case false => OrdinalLinkStatus.HashIndexMissing
+                }
+            }
+          case (ordinal, hash) => OrdinalLinkStatus.OrdinalOccupied(ordinal, hash).pure[F].widen
+        }
+      case None =>
+        exists(expectedHash).ifM(
+          read(expectedHash).flatMap {
+            case Some(snapshot) =>
+              exact(snapshot).ifM(
+                write(snapshot).handleErrorWith {
+                  // Another repair/download fiber may have installed the ordinal after our initial
+                  // read. Re-read and verify that winner; every other filesystem error remains loud.
+                  case _: UnableToPersistSnapshot => Applicative[F].unit
+                  case error                      => error.raiseError[F, Unit]
+                } >> read(expectedOrdinal).flatMap {
+                  case Some(relinked) =>
+                    exact(relinked).map {
+                      case true  => OrdinalLinkStatus.Repaired
+                      case false => OrdinalLinkStatus.RepairIncomplete
+                    }
+                  case None => OrdinalLinkStatus.RepairIncomplete.pure[F].widen
+                },
+                identify(snapshot).map { case (ordinal, hash) => OrdinalLinkStatus.HashContentMismatch(ordinal, hash) }
+              )
+            case None => OrdinalLinkStatus.HashUnreadable.pure[F].widen
+          },
+          OrdinalLinkStatus.Missing.pure[F].widen
+        )
+    }
+  }
+
+  /** Whether the ordinal index serves this hash body: the same file (hard link) or, after recovery installs both indexes separately, a
+    * byte-identical copy. Stat-only while the link is intact; never decodes or hashes.
+    */
+  def isIndexed(hash: Hash, ordinal: SnapshotOrdinal): F[Boolean] =
+    (getPath(hash), getPath(toOrdinalName(ordinal))).flatMapN { (hashFile, ordinalFile) =>
+      Async[F]
+        .blocking(JFiles.isSameFile(hashFile.path, ordinalFile.path))
+        .ifM(
+          ifTrue = true.pure[F],
+          ifFalse = Async[F]
+            .blocking(JFiles.size(hashFile.path) === JFiles.size(ordinalFile.path))
+            .ifM(
+              ifFalse = false.pure[F],
+              ifTrue = (readBytes(toHashName(hash)), readBytes(toOrdinalName(ordinal))).mapN {
+                case (Some(hashBytes), Some(ordinalBytes)) => Arrays.equals(hashBytes, ordinalBytes)
+                case _                                     => false
+              }
+            )
+        )
+        .recover { case _: NoSuchFileException => false }
+    }
 
   def delete(ordinal: SnapshotOrdinal): F[Unit] =
     delete(toOrdinalName(ordinal))
@@ -107,91 +262,196 @@ abstract class SnapshotLocalFileSystemStorage[
       link(hashName, toOrdinalName(snapshot))
     }
 
-  def findAbove(ordinal: SnapshotOrdinal): Stream[F, File] = {
-    val baseDirectory = (ordinal.value.value / ordinalChunkSize.value) * ordinalChunkSize.value
+  /** Enumerate every ordinal index above `ordinal`, including indexes after a missing/pruned chunk directory.
+    *
+    * Rollback anchors may be older than local retention while newer chunks are still present. Walking numerically until the first absent
+    * chunk therefore mistakes a sparse directory tree for the end of history and leaves a future branch available after restart. Directory
+    * names and ordinal file names are both treated as untrusted disk input; malformed entries are ignored, while every well-formed future
+    * ordinal is returned.
+    */
+  def findAbove(ordinal: SnapshotOrdinal): Stream[F, File] =
+    Stream.eval(streamOrdinalIndexesAbove(ordinal)).flatten
 
-    def isAbove(file: File): Boolean =
-      file.name.toLongOption.exists(_ > ordinal.value.value)
-
-    def listFilesFrom(base: Long): F[Stream[F, File]] =
-      dir
-        .map(_ / "ordinal" / base.toString)
-        .flatMap { baseDir =>
-          Async[F].blocking {
-            if (base == baseDirectory)
-              baseDir.list(f => !f.isDirectory && isAbove(f), maxDepth = 1)
-            else
-              baseDir.list(f => !f.isDirectory, maxDepth = 1)
-          }.handleErrorWith {
-            case _: java.nio.file.NoSuchFileException =>
-              // Directory doesn't exist or was removed - not an error
-              Async[F].pure(Iterator.empty)
-            case ex =>
-              logger.warn(ex)(s"Error listing files in directory ${baseDir.pathAsString}") >>
-                Async[F].pure(Iterator.empty)
-          }
+  private def streamIndexFiles(
+    indexName: String,
+    maxDepth: Int,
+    include: File => Boolean
+  ): F[Stream[F, File]] = {
+    def entries(directory: File): Stream[F, File] =
+      Stream
+        .bracket(Async[F].blocking(JFiles.list(directory.path)))(listing => Async[F].blocking(listing.close()))
+        .flatMap(listing => Stream.fromBlockingIterator[F](listing.iterator().asScala.map(File(_)), chunkSize = 64))
+        .handleErrorWith {
+          // A directory removed during cleanup has no remaining entries. Every
+          // other listing/stat failure is safety-relevant and stays loud.
+          case _: NoSuchFileException => Stream.empty
+          case error                  => Stream.raiseError(error)
         }
-        .map(_.toList)
-        .map(Stream.emits(_))
 
-    Stream
-      .unfoldEval[F, Long, List[File]](baseDirectory) { currentBase =>
-        val currentDirF = dir.map(_ / "ordinal" / currentBase.toString)
-
-        currentDirF.flatMap { currentDir =>
-          Async[F].blocking(currentDir.exists).flatMap {
-            case false => Async[F].pure(None)
-            case true =>
-              listFilesFrom(currentBase).flatMap { stream =>
-                stream.compile.toList.map { files =>
-                  Some((files, currentBase + ordinalChunkSize.value.toLong))
-                }
-              }
-          }
-        }
+    def loop(directory: File, depth: Int): Stream[F, File] =
+      entries(directory).evalMap { child =>
+        Async[F]
+          .blocking(
+            JFiles.readAttributes(child.path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+          )
+          .map(attributes => child -> attributes)
+          .attempt
+      }.flatMap {
+        case Left(_: NoSuchFileException) => Stream.empty
+        case Left(error)                  => Stream.raiseError(error)
+        case Right((child, attributes)) if attributes.isSymbolicLink =>
+          Stream.raiseError(
+            new IllegalStateException(s"Symbolic link is forbidden in $indexName snapshot index: ${child.pathAsString}")
+          )
+        case Right((child, attributes)) if attributes.isDirectory =>
+          val childDepth = depth + 1
+          if (childDepth < maxDepth) loop(child, childDepth)
+          else
+            Stream.raiseError(
+              new IllegalStateException(
+                s"Unexpected directory below $indexName snapshot index depth=$childDepth path=${child.pathAsString}"
+              )
+            )
+        case Right((child, _)) if include(child) => Stream.emit(child)
+        case Right(_)                            => Stream.empty
       }
-      .flatMap(files => Stream.emits(files))
+
+    dir.map(_ / indexName).map { indexRoot =>
+      Stream
+        .eval(
+          Async[F]
+            .blocking(JFiles.readAttributes(indexRoot.path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS))
+            .attempt
+        )
+        .flatMap {
+          case Left(_: NoSuchFileException) => Stream.empty
+          case Left(error)                  => Stream.raiseError(error)
+          case Right(attributes) if !attributes.isDirectory || attributes.isSymbolicLink =>
+            Stream.raiseError(
+              new IllegalStateException(s"Snapshot index root is not a directory: ${indexRoot.pathAsString}")
+            )
+          case Right(_) => loop(indexRoot, depth = 0)
+        }
+        .handleErrorWith { error =>
+          Stream.eval(logger.warn(error)(s"Error enumerating $indexName snapshot indexes")) >>
+            Stream.raiseError(error)
+        }
+    }
   }
+
+  private def streamOrdinalIndexesAbove(ordinal: SnapshotOrdinal): F[Stream[F, File]] =
+    streamIndexFiles(
+      indexName = "ordinal",
+      maxDepth = 2,
+      include = file => file.name.toLongOption.exists(_ > ordinal.value.value)
+    )
+
+  private def unlinkRecoveryIndex(file: File): F[Unit] =
+    Async[F]
+      .blocking(file.delete())
+      .void
+      .handleErrorWith {
+        case _: NoSuchFileException => Async[F].unit
+        case error                  => error.raiseError[F, Unit]
+      }
+
+  private def isCanonicalOrdinalIndex(file: File, ordinal: SnapshotOrdinal): Boolean = {
+    val expected = path.toNioPath.resolve(toOrdinalName(ordinal)).toAbsolutePath.normalize()
+    val actual = file.path.toAbsolutePath.normalize()
+
+    actual == expected
+  }
+
+  /** Resolve the one indexed value occupying the selected recovery anchor. Unreadable or mismatched ordinal indexes are unlinked so
+    * validated recovery can install the selected anchor. Unreachable hash objects are left in place and confer no canonical authority.
+    */
+  private def cleanupConflictingAnchorOrdinal(
+    ordinal: SnapshotOrdinal,
+    retainedAnchorHash: Option[Hash],
+    movePersistedToTmp: (Hash, SnapshotOrdinal) => F[Unit]
+  )(implicit hs: HasherSelector[F]): F[Unit] =
+    retainedAnchorHash.traverse_ { expectedHash =>
+      val ordinalName = toOrdinalName(ordinal)
+
+      read(ordinalName).flatMap {
+        case Some(snapshot) if snapshot.ordinal === ordinal =>
+          HasherSelector[F]
+            .forOrdinal(ordinal) { implicit hasher =>
+              snapshot.toHashed.map(_.hash)
+            }
+            .flatMap { actualHash =>
+              movePersistedToTmp(actualHash, ordinal).unlessA(actualHash === expectedHash)
+            }
+        case Some(snapshot) =>
+          logger.warn(
+            s"Removing recovery-anchor ordinal index with mismatched body ordinal=${ordinal.show} " +
+              s"bodyOrdinal=${snapshot.ordinal.show}"
+          ) >> delete(ordinalName)
+        case None =>
+          exists(ordinalName).ifM(
+            logger.warn(
+              s"Removing unreadable recovery-anchor ordinal index ordinal=${ordinal.show}; " +
+                "the selected recovery anchor is independently validated before installation"
+            ) >> delete(ordinalName),
+            Async[F].unit
+          )
+      }
+    }
 
   def processFileChunk(
     chunk: Stream[F, File],
     movePersistedToTmp: (Hash, SnapshotOrdinal) => F[Unit]
   )(implicit hs: HasherSelector[F]): F[Unit] =
     chunk
-      .map(file => file.name.toLongOption.flatMap(SnapshotOrdinal(_)))
-      .collect { case Some(fileOrdinal) => fileOrdinal }
+      .map(file => file -> file.name.toLongOption.flatMap(SnapshotOrdinal(_)))
+      .collect { case (file, Some(fileOrdinal)) => file -> fileOrdinal }
       .parEvalMapUnordered(maxParallelFileOperations) { fileOrdinal =>
-        val operation = for {
-          snapshotOpt <- read(fileOrdinal)
-          _ <- snapshotOpt match {
-            case Some(snapshot) =>
-              HasherSelector[F].withCurrent { implicit hasher =>
-                for {
-                  hashed <- snapshot.toHashed
-                  _ <- movePersistedToTmp(hashed.hash, hashed.ordinal).handleErrorWith {
-                    case _: java.nio.file.NoSuchFileException =>
-                      // File already moved/deleted - this is expected during concurrent cleanup
-                      logger.debug(s"File already removed during cleanup for ordinal=${snapshot.ordinal}")
-                    case err =>
-                      logger.warn(err)(
-                        s"Failed to move persisted to tmp for ordinal=${snapshot.ordinal}, hash=${hashed.hash}"
-                      ) >>
-                        Async[F].raiseError(err)
-                  }
-                } yield ()
-              }
-            case None =>
-              logger.debug(s"No snapshot found for ordinal $fileOrdinal") >> Async[F].unit
-          }
-        } yield ()
+        val (file, ordinal) = fileOrdinal
+        val operation =
+          if (!isCanonicalOrdinalIndex(file, ordinal))
+            logger.warn(
+              s"Removing misplaced future ordinal index path=${file.pathAsString} ordinal=${ordinal.show}"
+            ) >> unlinkRecoveryIndex(file)
+          else
+            read(toOrdinalName(ordinal)).flatMap {
+              case Some(snapshot) if snapshot.ordinal === ordinal =>
+                HasherSelector[F].forOrdinal(ordinal) { implicit hasher =>
+                  for {
+                    hashed <- snapshot.toHashed
+                    _ <- movePersistedToTmp(hashed.hash, ordinal).handleErrorWith {
+                      case _: java.nio.file.NoSuchFileException =>
+                        // File already moved/deleted - this is expected during concurrent cleanup
+                        logger.debug(s"File already removed during cleanup for ordinal=${snapshot.ordinal}")
+                      case err =>
+                        logger.warn(err)(
+                          s"Failed to move persisted to tmp for ordinal=${snapshot.ordinal}, hash=${hashed.hash}"
+                        ) >>
+                          Async[F].raiseError(err)
+                    }
+                  } yield ()
+                }
+              case Some(snapshot) =>
+                logger.warn(
+                  s"Removing future ordinal index with mismatched body path=${file.pathAsString} " +
+                    s"indexOrdinal=${ordinal.show} bodyOrdinal=${snapshot.ordinal.show}"
+                ) >> unlinkRecoveryIndex(file)
+              case None =>
+                // The ordinal filename alone proves this index is in the discarded
+                // suffix. Unlink it even if its body is torn. Any remaining hash
+                // object is inert unless explicitly reached and validated by recovery.
+                logger.warn(s"Removing unreadable future ordinal index path=${file.pathAsString} ordinal=${ordinal.show}") >>
+                  unlinkRecoveryIndex(file)
+            }
 
         operation.handleErrorWith {
           case _: java.nio.file.NoSuchFileException =>
-            // File was deleted between listing and processing - expected during cleanup
+            // File was deleted between listing and processing - expected during cleanup.
             Async[F].unit
           case err =>
-            logger.warn(err)(s"Failed to process file with ordinal $fileOrdinal") >>
-              Async[F].unit
+            // Recovery must complete indexed suffix cleanup before installing
+            // its head. Propagate persistence failures so callers can retry.
+            logger.warn(err)(s"Failed to process file with ordinal $ordinal") >>
+              err.raiseError[F, Unit]
         }
       }
       .compile
@@ -200,46 +460,33 @@ abstract class SnapshotLocalFileSystemStorage[
   def cleanupAboveOrdinal(
     ordinal: SnapshotOrdinal,
     movePersistedToTmp: (Hash, SnapshotOrdinal) => F[Unit]
-  )(implicit hs: HasherSelector[F]): F[Unit] = for {
-    _ <- logger.debug(s"Searching for persisted files above ordinal ${ordinal.show}")
-    baseDirectory = (ordinal.value.value / ordinalChunkSize.value) * ordinalChunkSize.value
+  )(implicit hs: HasherSelector[F]): F[Unit] =
+    cleanupCanonicalSuffix(ordinal, none, movePersistedToTmp)
 
-    _ <- baseDirectory.tailRecM { currentBase =>
-      for {
-        baseDir <- dir.map(_ / "ordinal" / currentBase.toString)
-        baseDirExists <- Async[F].blocking(baseDir.exists)
-        result <-
-          if (!baseDirExists) {
-            ().asRight[Long].pure
-          } else {
-            for {
-              _ <- logger.debug(s"Processing directory for base $currentBase")
+  /** Remove future ordinal indexes and resolve an indexed conflict at the selected anchor.
+    *
+    * Only hashes identified directly through these ordinal indexes are moved. The hash tree is never enumerated: unreachable objects may
+    * remain readable by hash, but their presence does not make them canonical anchors. Callers retain responsibility for validating the
+    * selected lineage and context and installing the recovery head with the appropriate persistence lock.
+    */
+  def cleanupCanonicalSuffix(
+    ordinal: SnapshotOrdinal,
+    anchorHash: Hash,
+    movePersistedToTmp: (Hash, SnapshotOrdinal) => F[Unit]
+  )(implicit hs: HasherSelector[F]): F[Unit] =
+    cleanupCanonicalSuffix(ordinal, anchorHash.some, movePersistedToTmp)
 
-              files <- Async[F].blocking {
-                if (currentBase == baseDirectory)
-                  baseDir
-                    .list(
-                      f => !f.isDirectory && f.name.toLongOption.exists(_ > ordinal.value.value),
-                      maxDepth = 1
-                    )
-                    .toList
-                else
-                  baseDir.list(f => !f.isDirectory, maxDepth = 1).toList
-              }.handleErrorWith {
-                case _: java.nio.file.NoSuchFileException =>
-                  // Directory was removed - not an error during cleanup
-                  Async[F].pure(List.empty)
-                case ex =>
-                  logger.warn(ex)(s"Error listing files in directory ${baseDir.pathAsString}") >>
-                    Async[F].pure(List.empty)
-              }.map(Stream.emits(_))
-
-              _ <- processFileChunk(files, movePersistedToTmp)
-            } yield (currentBase + ordinalChunkSize.value).asLeft[Unit]
-          }
-      } yield result
-    }
-  } yield ()
+  private def cleanupCanonicalSuffix(
+    ordinal: SnapshotOrdinal,
+    retainedAnchorHash: Option[Hash],
+    movePersistedToTmp: (Hash, SnapshotOrdinal) => F[Unit]
+  )(implicit hs: HasherSelector[F]): F[Unit] =
+    for {
+      _ <- logger.debug(s"Searching for snapshot ordinal indexes above ordinal ${ordinal.show}")
+      ordinalIndexes <- streamOrdinalIndexesAbove(ordinal)
+      _ <- processFileChunk(ordinalIndexes, movePersistedToTmp)
+      _ <- cleanupConflictingAnchorOrdinal(ordinal, retainedAnchorHash, movePersistedToTmp)
+    } yield ()
 
   private def toOrdinalName(snapshot: S): String = toOrdinalName(snapshot.ordinal)
 
@@ -254,6 +501,32 @@ abstract class SnapshotLocalFileSystemStorage[
 }
 
 object SnapshotLocalFileSystemStorage {
+
+  sealed trait OrdinalLinkStatus {
+    def label: String
+    def usable: Boolean = false
+  }
+
+  object OrdinalLinkStatus {
+    case object Linked extends OrdinalLinkStatus {
+      val label: String = "linked"
+      override val usable: Boolean = true
+    }
+    case object Repaired extends OrdinalLinkStatus {
+      val label: String = "repaired"
+      override val usable: Boolean = true
+    }
+    case object Missing extends OrdinalLinkStatus { val label: String = "missing" }
+    case object HashIndexMissing extends OrdinalLinkStatus { val label: String = "hash_index_missing" }
+    case object HashUnreadable extends OrdinalLinkStatus { val label: String = "hash_unreadable" }
+    case object RepairIncomplete extends OrdinalLinkStatus { val label: String = "repair_incomplete" }
+    final case class OrdinalOccupied(actualOrdinal: SnapshotOrdinal, actualHash: Hash) extends OrdinalLinkStatus {
+      val label: String = "ordinal_occupied"
+    }
+    final case class HashContentMismatch(actualOrdinal: SnapshotOrdinal, actualHash: Hash) extends OrdinalLinkStatus {
+      val label: String = "hash_content_mismatch"
+    }
+  }
 
   case class UnableToPersistSnapshot(ordinalName: String, hashName: String, hashFileExists: Boolean) extends NoStackTrace {
     override val getMessage: String = s"Ordinal $ordinalName exists. File $hashName exists: $hashFileExists."

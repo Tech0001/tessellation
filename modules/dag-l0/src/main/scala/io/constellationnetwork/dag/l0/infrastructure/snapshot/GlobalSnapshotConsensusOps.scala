@@ -13,18 +13,18 @@ object GlobalSnapshotConsensusOps {
   def make: GlobalSnapshotConsensusOps = new GlobalSnapshotConsensusOps {
     def collectedKinds(status: GlobalSnapshotStatus): Set[GlobalConsensusKind] =
       status match {
-        case CollectingFacilities(_, _, _)       => Set.empty
-        case CollectingProposals(_, _, _, _, _)  => Set(Facility)
-        case CollectingSignatures(_, _, _, _, _) => Set(Facility, Proposal)
-        case Finished(_, _, _, _, _, _)          => Set(Facility, Proposal, Signature)
+        case _: CollectingFacilities => Set.empty
+        case _: CollectingProposals  => Set(Facility)
+        case _: CollectingSignatures => Set(Facility, Proposal)
+        case _: Finished             => Set(Facility, Proposal, Signature)
       }
 
     def maybeCollectingKind(status: GlobalSnapshotStatus): Option[GlobalConsensusKind] =
       status match {
-        case CollectingFacilities(_, _, _)       => Facility.some
-        case CollectingProposals(_, _, _, _, _)  => Proposal.some
-        case CollectingSignatures(_, _, _, _, _) => Signature.some
-        case Finished(_, _, _, _, _, _)          => none
+        case _: CollectingFacilities => Facility.some
+        case _: CollectingProposals  => Proposal.some
+        case _: CollectingSignatures => Signature.some
+        case _: Finished             => none
       }
 
     def kindGetter: GlobalConsensusKind => PeerDeclarations => Option[declaration.PeerDeclaration] = {
@@ -43,11 +43,23 @@ object GlobalSnapshotConsensusOps {
       case _                      => false
     }
 
+    def isSignaturesPhase(status: GlobalSnapshotStatus): Boolean = status match {
+      case _: CollectingSignatures => true
+      case _                       => false
+    }
+
     def phaseIndex(status: GlobalSnapshotStatus): Int = status match {
       case _: CollectingFacilities => 0
       case _: CollectingProposals  => 1
       case _: CollectingSignatures => 2
       case _: Finished             => 3
+    }
+
+    def freshCollectingFacilities(status: GlobalSnapshotStatus): Option[GlobalSnapshotStatus] = status match {
+      case value: CollectingFacilities => CollectingFacilities(none, value.facilitatorsHash, value.lastSnapshotHash).some
+      case value: CollectingProposals  => CollectingFacilities(none, value.facilitatorsHash, value.lastSnapshotHash).some
+      case value: CollectingSignatures => CollectingFacilities(none, value.facilitatorsHash, value.lastSnapshotHash).some
+      case _: Finished                 => none
     }
   }
 }

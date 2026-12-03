@@ -92,6 +92,14 @@ abstract class TessellationIOApp[A <: CliMethod](
       }
       .loadF[IO, C]()
 
+  /** Optional layer-specific consensus fingerprint advertised by this node during cluster joining.
+    *
+    * L0 applications override this with the hash of the exact effective configuration consumed by their consensus engine. Other layers
+    * retain `None`, so the shared cluster stack does not pretend to know a consensus configuration it does not own.
+    */
+  protected def loadEffectiveConsensusConfig(_method: A, _sharedConfig: SharedConfig): IO[Option[ConsensusConfig]] =
+    IO.pure(None)
+
   override protected def computeWorkerThreadCount: Int =
     Math.max(2, Runtime.getRuntime().availableProcessors() - 1)
 
@@ -111,11 +119,14 @@ abstract class TessellationIOApp[A <: CliMethod](
 
         val _hashSelect = new HashSelect {
           def select(ordinal: SnapshotOrdinal): HashLogic =
-            if (ordinal <= cfg.lastKryoHashOrdinal.getOrElse(cfg.environment, SnapshotOrdinal.MinValue)) KryoHash else JsonHash
+            if (ordinal <= cfg.lastKryoHashOrdinalFor(cfg.environment)) KryoHash else JsonHash
         }
 
         implicit val _globalStateProofSelector: GlobalStateProofSelector =
-          GlobalStateProofSelector(cfg.lastLegacyStateProofOrdinal.getOrElse(cfg.environment, SnapshotOrdinal.unsafeApply(Long.MaxValue)))
+          GlobalStateProofSelector(
+            cfg.lastLegacyStateProofOrdinalFor(cfg.environment),
+            cfg.fieldsAddedOrdinals.subTrieRootsFor(cfg.environment)
+          )
 
         implicit val _currencyStateProofSelector: CurrencyStateProofSelector =
           CurrencyStateProofSelector.instance
@@ -137,6 +148,7 @@ abstract class TessellationIOApp[A <: CliMethod](
                 logger.info(s"App environment: ${cfg.environment}") >>
                 logger.info(s"App version: ${version.show}") >>
                 logger.info(s"App collateral: ${cfg.collateral.amount.show}") >>
+                TessellationIOApp.logHeapCheck(logger) >>
                 jarHash(cfg.environment).flatMap { jarHash =>
                   logger.info(s"Jar hash: ${jarHash.value}") >>
                     KryoSerializer.forAsync[IO](registrar).use { implicit _kryoPool =>
@@ -183,6 +195,11 @@ abstract class TessellationIOApp[A <: CliMethod](
                                           .withCurrent(_.hash(version))
                                           .asResource
                                           .map(x => sys.env.get("CL_VERSION_HASH").map(Hash(_)).getOrElse(x))
+                                        loadedEffectiveConsensusConfig <- loadEffectiveConsensusConfig(method, cfg).asResource
+                                        consensusConfigHash = loadedEffectiveConsensusConfig.map(_.deterministicConfigHash)
+                                        _ <- logger
+                                          .info(s"Consensus config hash: ${consensusConfigHash.fold("disabled")(_.value)}")
+                                          .asResource
                                         metagraphVersionHash <- _hasherSelector
                                           .withCurrent(_.hash(metagraphVersion))
                                           .asResource
@@ -192,8 +209,12 @@ abstract class TessellationIOApp[A <: CliMethod](
                                         _prioritySeedlist <- loadSeedlist("prioritySeedlist", method.prioritySeedlistPath).asResource
                                         _trustRatings <- method.trustRatingsPath.traverse(TrustRatingCsvLoader.make[IO].load).asResource
                                         maybeCustomAllowanceList <- loadAllowanceList("allowanceList", method.allowanceListPath).asResource
+                                        globalSnapshotSignerAllowlist =
+                                          (if (layer == DagL0) _seedlist else _l0Seedlist).map(_.map(_.peerId))
                                         storages <- _hasherSelector
-                                          .withCurrent(implicit hasher => SharedStorages.make[IO](clusterId, cfg))
+                                          .withCurrent(implicit hasher =>
+                                            SharedStorages.make[IO](clusterId, cfg, globalSnapshotSignerAllowlist)
+                                          )
                                           .asResource
                                         res <- SharedResources.make[IO](cfg, _keyPair.getPrivate, storages.session, selfId)
                                         session = Session.make[IO](storages.session, storages.node, storages.cluster)
@@ -255,6 +276,7 @@ abstract class TessellationIOApp[A <: CliMethod](
                                             _seedlist,
                                             _restartSignal,
                                             versionHash,
+                                            consensusConfigHash,
                                             metagraphVersionHash,
                                             jarHash,
                                             cfg.collateral,
@@ -278,6 +300,7 @@ abstract class TessellationIOApp[A <: CliMethod](
                                             _seedlist,
                                             selfId,
                                             versionHash,
+                                            consensusConfigHash,
                                             metagraphVersionHash,
                                             maybeCustomAllowanceList,
                                             tokenIdentifierOpt
@@ -301,6 +324,7 @@ abstract class TessellationIOApp[A <: CliMethod](
                                           val trustRatings = _trustRatings
 
                                           val sharedConfig = cfg
+                                          val effectiveConsensusConfig = loadedEffectiveConsensusConfig
 
                                           val hashSelect = _hashSelect
 
@@ -373,5 +397,36 @@ abstract class TessellationIOApp[A <: CliMethod](
         password.value.value.toCharArray,
         password.value.value.toCharArray
       )
+
+}
+
+object TessellationIOApp {
+
+  /** Recommended JVM max heap (megabytes) for a validator participating in global consensus.
+    *
+    * Matches the mainnet default documented in `docker/bin/docker-env-setup.sh` (-Xmx8192M = 8 GB).
+    *
+    * Under-provisioned heap causes long stop-the-world GC pauses -- observed on testnet: a validator with an undersized heap stalled for
+    * 21.5 seconds in a single GC event, backing up the consensus command queue and indirectly draining neighbor peers that were waiting on
+    * its HTTP responses. This constant is the threshold we log a warning at; it is not enforced (operators may still run under-provisioned
+    * nodes, they just see a loud startup message).
+    */
+  private val RecommendedHeapMb: Long = 8192L
+
+  /** Emit a startup log line describing the JVM max heap, and a loud error if it is below the recommended floor. Operators see this on
+    * every startup regardless of launcher (docker, systemd, bare JVM, etc.) because it reads `Runtime.getRuntime.maxMemory()` directly.
+    */
+  def logHeapCheck(logger: org.typelevel.log4cats.SelfAwareStructuredLogger[IO]): IO[Unit] =
+    IO(Runtime.getRuntime.maxMemory() / (1024L * 1024L)).flatMap { heapMaxMb =>
+      if (heapMaxMb < RecommendedHeapMb)
+        logger.error(
+          s"JVM max heap = ${heapMaxMb}MB, below recommended ${RecommendedHeapMb}MB. " +
+            s"Undersized heap causes long GC pauses which stall consensus and degrade cluster " +
+            s"throughput. Set JVM max heap to at least ${RecommendedHeapMb}m via your launcher " +
+            s"(e.g. -Xmx${RecommendedHeapMb}m, JAVA_OPTS, or jvm.options)."
+        )
+      else
+        logger.info(s"JVM max heap = ${heapMaxMb}MB (recommended >= ${RecommendedHeapMb}MB).")
+    }
 
 }

@@ -3,6 +3,7 @@ package io.constellationnetwork.node.shared.domain.cluster.programs
 import cats.data.{EitherT, NonEmptySet}
 import cats.effect.Async
 import cats.effect.std.{Random, Supervisor}
+import cats.effect.syntax.all._
 import cats.syntax.applicative._
 import cats.syntax.applicativeError._
 import cats.syntax.apply._
@@ -16,6 +17,7 @@ import cats.syntax.parallel._
 import cats.syntax.show._
 import cats.{Applicative, MonadThrow, Parallel}
 
+import scala.concurrent.duration._
 import scala.util.control.NoStackTrace
 
 import io.constellationnetwork.domain.allowance_list.AllowanceListEntry
@@ -88,7 +90,8 @@ class Joining[
             nodeStorage
               .tryModifyState(SessionStarted, stateAfterJoining)
               .whenA(peers.nonEmpty)
-          }
+          } >>
+          reconcileConcurrentJoin(toPeer)
       }.start
 
   def rejoin(withPeer: PeerToJoin): F[Unit] =
@@ -166,11 +169,32 @@ class Joining[
       .semiflatMap(discoverFrom)
       .map(_.map(toP2PContext))
 
-  private def joinAll(peerToJoin: P2PContext): F[Unit] = {
+  /** Initial joiners can contact the same entry peer at nearly the same time. Their first discovery responses are then valid but incomplete
+    * snapshots of the changing cluster, leaving peer pairs permanently unknown because ordinary discovery only runs during join. Re-query
+    * the authenticated entry peer on a short bounded backoff and connect every newly discovered peer. Each handshake remains fully
+    * validated, and an empty discovery response is a no-op.
+    */
+  private def reconcileConcurrentJoin(entryPeer: P2PContext): F[Unit] =
+    List(1.second, 2.seconds, 4.seconds).traverse_ { delay =>
+      Async[F].sleep(delay) >>
+        clusterStorage
+          .getPeer(entryPeer.id)
+          .flatMap {
+            case None => Applicative[F].unit
+            case Some(peer) =>
+              discoverFrom(peer).flatMap(discovered => joinAll(discovered.toList.map(toP2PContext).toSet))
+          }
+          .handleErrorWith(error => logger.warn(error)(s"Concurrent join reconciliation failed through ${entryPeer.id.show}"))
+    }
+
+  private def joinAll(peerToJoin: P2PContext): F[Unit] =
+    joinAll(Set(peerToJoin))
+
+  private def joinAll(initialPeers: Set[P2PContext]): F[Unit] = {
     type Agg = (Set[P2PContext], Set[P2PContext])
     type Res = Unit
 
-    (Set(peerToJoin), Set.empty[P2PContext]).tailRecM {
+    (initialPeers, Set.empty[P2PContext]).tailRecM {
       case (toJoin, _) if toJoin.isEmpty => ().asRight[Agg].pure
       case (toJoin, attempted) =>
         for {
@@ -181,6 +205,7 @@ class Joining[
                 .as(Set.empty[P2PContext])
             }
           }
+            .guarantee(peerDiscovery.markAttemptsFinished(toJoin.toList.map(_.id).toSet))
           reduced = discovered.combineAll
           updatedAttempted = attempted ++ toJoin
           updatedToJoin = reduced.diff(updatedAttempted)
@@ -300,10 +325,11 @@ class Joining[
       allowanceListHash <- allowanceList.map(_.map(_.peerId)).hash
       _ <- Applicative[F].unlessA(registrationRequest.allowanceList === allowanceListHash)(AllowanceListDoesNotMatch.raiseError[F, Unit])
 
-      // Validate consensus config hash if both sides provide it (backward-compatible: skip during rolling upgrades)
-      configHashMismatch = (consensusConfigHash, registrationRequest.consensusConfigHash)
-        .mapN(_ =!= _)
-        .getOrElse(false)
+      // L0 advertises the hash of the exact effective configuration consumed by consensus. A
+      // missing value on only one side is also a mismatch: `versionHash` fences software releases,
+      // while this independent fence prevents equal-version peers with divergent runtime consensus
+      // settings from joining. Non-L0 layers advertise None on both sides.
+      configHashMismatch = !Joining.consensusConfigHashesMatch(consensusConfigHash, registrationRequest.consensusConfigHash)
       _ <- ConsensusConfigMismatch.raiseError[F, Unit].whenA(configHashMismatch)
 
     } yield ()
@@ -314,4 +340,14 @@ class Joining[
       isSignerCorrect = signed.proofs.forall(_.id == id)
       hasValidSignature <- signed.hasValidSignature
     } yield isSignedRequestConsistent && isSignerCorrect && hasValidSignature
+}
+
+object Joining {
+
+  /** Strict optional equality: `None` is compatible only with `None`.
+    *
+    * This keeps non-L0 layers compatible while making an advertised L0 fingerprint mandatory on both sides of an L0 join.
+    */
+  private[programs] def consensusConfigHashesMatch(local: Option[Hash], remote: Option[Hash]): Boolean =
+    local === remote
 }

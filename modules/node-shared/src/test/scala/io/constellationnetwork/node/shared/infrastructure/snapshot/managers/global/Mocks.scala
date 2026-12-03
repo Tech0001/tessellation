@@ -17,6 +17,7 @@ import scala.collection.immutable.{SortedMap, SortedSet}
 
 import io.constellationnetwork.env.AppEnvironment
 import io.constellationnetwork.json.JsonSerializer
+import io.constellationnetwork.node.shared.config.FieldsAddedOrdinalsFixtures
 import io.constellationnetwork.node.shared.config.types._
 import io.constellationnetwork.node.shared.domain.block.processing._
 import io.constellationnetwork.node.shared.domain.delegatedStake.{
@@ -71,7 +72,10 @@ import io.circe.Json
 object Mocks {
 
   private[snapshot] def mkManager(
-    initialSnapshotInfo: Option[GlobalSnapshotInfo] = None
+    initialSnapshotInfo: Option[GlobalSnapshotInfo] = None,
+    fixingDelegatedStakeDoubleWithdrawalOrdinal: SnapshotOrdinal = SnapshotOrdinal.MinValue,
+    fixingSpendActionAggregateBalanceOrdinal: SnapshotOrdinal = SnapshotOrdinal.MinValue,
+    spendActionValidatorOverride: Option[SpendActionValidator[IO]] = None
   )(implicit h: Hasher[IO], sp: SecurityProvider[IO]): IO[GlobalSnapshotAcceptanceManager[IO]] = {
     // Create mock dependencies for testing
     val mockBlockAcceptanceManager = new BlockAcceptanceManager[IO] {
@@ -113,7 +117,8 @@ object Mocks {
         context: AllowSpendBlockAcceptanceContext[IO],
         snapshotOrdinal: SnapshotOrdinal,
         shouldPerformMetagraphSpecificValidations: Boolean,
-        lastGlobalSnapshotEpochProgress: Option[EpochProgress]
+        lastGlobalSnapshotEpochProgress: Option[EpochProgress],
+        creditDestination: Boolean
       )(implicit hasher: Hasher[IO]): IO[AllowSpendBlockAcceptanceResult] = AllowSpendBlockAcceptanceResult(
         contextUpdate = AllowSpendBlockAcceptanceContextUpdate.empty,
         accepted = List.empty[Signed[AllowSpendBlock]],
@@ -125,7 +130,8 @@ object Mocks {
         context: AllowSpendBlockAcceptanceContext[IO],
         snapshotOrdinal: SnapshotOrdinal,
         shouldPerformMetagraphSpecificValidations: Boolean,
-        lastGlobalSnapshotEpochProgress: Option[EpochProgress]
+        lastGlobalSnapshotEpochProgress: Option[EpochProgress],
+        creditDestination: Boolean
       )(implicit hasher: Hasher[IO]): IO[Either[AllowSpendBlockNotAcceptedReason, AllowSpendBlockAcceptanceContextUpdate]] =
         AllowSpendBlockAcceptanceContextUpdate.empty.asRight.pure[IO]
     }
@@ -193,7 +199,10 @@ object Mocks {
     }
 
     val updateDelegatedStakeValidator = UpdateDelegatedStakeValidator.make[IO](SignedValidator.make[IO], None)
-    val updateDelegatedStakeAcceptanceManager = UpdateDelegatedStakeAcceptanceManager.make[IO](updateDelegatedStakeValidator)
+    val updateDelegatedStakeAcceptanceManager = UpdateDelegatedStakeAcceptanceManager.make[IO](
+      updateDelegatedStakeValidator,
+      fixingDelegatedStakeDoubleWithdrawalOrdinal
+    )
 
     val mockUpdateNodeCollateralAcceptanceManager = new UpdateNodeCollateralAcceptanceManager[IO] {
       def accept(
@@ -223,7 +232,8 @@ object Mocks {
       override def validateReturningAcceptedAndRejected(
         spendActions: Map[Address, List[SpendAction]],
         activeAllowSpends: SortedMap[Option[Address], SortedMap[Address, SortedSet[Signed[AllowSpend]]]],
-        allBalances: Map[Option[Address], SortedMap[Address, Balance]]
+        allBalances: Map[Option[Address], SortedMap[Address, Balance]],
+        enforceAggregateBalance: Boolean
       ): IO[(Map[Address, List[SpendAction]], Map[Address, (SpendAction, List[SpendActionValidator.SpendActionValidationError])])] =
         (Map.empty[Address, List[SpendAction]], Map.empty[Address, (SpendAction, List[SpendActionValidator.SpendActionValidationError])])
           .pure[IO]
@@ -269,17 +279,9 @@ object Mocks {
               initialSnapshotInfo.traverse_(info => mptStore.syncFromGlobalSnapshotInfo(info, SnapshotOrdinal.MinValue)) >>
                 GlobalSnapshotAcceptanceManager
                   .make[IO](
-                    FieldsAddedOrdinals(
-                      Map.empty,
-                      Map.empty,
-                      Map.empty,
-                      Map.empty,
-                      Map.empty,
-                      Map.empty,
-                      Map.empty,
-                      Map.empty,
-                      Map.empty,
-                      Map.empty
+                    FieldsAddedOrdinalsFixtures.current.copy(
+                      fixingDelegatedStakeDoubleWithdrawal = Map(AppEnvironment.Dev -> fixingDelegatedStakeDoubleWithdrawalOrdinal),
+                      fixingSpendActionAggregateBalance = Map(AppEnvironment.Dev -> fixingSpendActionAggregateBalanceOrdinal)
                     ),
                     MetagraphsSyncConfig(PosInt(100)),
                     AppEnvironment.Dev,
@@ -290,7 +292,7 @@ object Mocks {
                     updateNodeParametersAcceptanceManager = mockUpdateNodeParametersAcceptanceManager,
                     updateDelegatedStakeAcceptanceManager = updateDelegatedStakeAcceptanceManager,
                     updateNodeCollateralAcceptanceManager = mockUpdateNodeCollateralAcceptanceManager,
-                    spendActionValidator = mockSpendActionValidator,
+                    spendActionValidator = spendActionValidatorOverride.getOrElse(mockSpendActionValidator),
                     pricingUpdateValidator = mockPricingUpdateValidator,
                     priceStateUpdater = mockPriceStateUpdater,
                     collateral = Amount.empty,
@@ -325,6 +327,7 @@ object Mocks {
       updateNodeParameters,
       activeDelegatedStakes,
       delegatedStakesWithdrawals,
+      Some(SortedMap.empty),
       Some(SortedMap.empty),
       Some(SortedMap.empty),
       Some(SortedMap.empty),
@@ -730,7 +733,7 @@ object Mocks {
       }
 
       private def getStakedAmount(stakeRecord: DelegatedStakeRecord): Long =
-        stakeRecord.event.value.amount.value.value + stakeRecord.rewards.value
+        stakeRecord.amount.value.value + stakeRecord.rewards.value
 
       private def getTotalActiveStake(
         activeDelegatedStakes: SortedMap[Address, SortedSet[DelegatedStakeRecord]]
@@ -947,7 +950,7 @@ object Mocks {
               lastSnapshotContext.updateNodeParameters.getOrElse(SortedMap.empty),
               delegatorRewardPool,
               delegatedStakeDiffs.acceptedCreates
-            ).map(_.toSortedMap)
+            ).map(_.map { case (k, v) => k -> SortedMap.from(v) }.toSortedMap)
 
           nodeOperatorRewards <-
             calculateNodeOperatorRewards(
@@ -980,17 +983,21 @@ object Mocks {
 
           withdrawalRewardTxs <-
             calculateWithdrawalRewardTransactions(
-              partitionedRecords.expiredWithdrawalsDelegatedStaking.toList.flatMap {
-                case (address, withdrawals) =>
-                  withdrawals.toList.mapFilter { withdrawal =>
-                    Option.when(withdrawal.rewards.value > Balance.empty.value) {
-                      (address, Amount(NonNegLong.unsafeFrom(withdrawal.rewards.value.value)))
+              partitionedRecords.withdrawalSettlement.map(_.rewardsByAddress.toMap).getOrElse {
+                partitionedRecords.expiredWithdrawalsDelegatedStaking.toList.flatMap {
+                  case (address, withdrawals) =>
+                    withdrawals.toList.mapFilter { withdrawal =>
+                      Option.when(withdrawal.rewards.value > Balance.empty.value) {
+                        (address, Amount(NonNegLong.unsafeFrom(withdrawal.rewards.value.value)))
+                      }
                     }
-                  }
-              }.toMap
+                }.toMap
+              }
             )
 
-          totalEmittedReward <- DelegatedRewardsDistributor.sumMintedAmount(
+          totalEmittedReward <- (if (partitionedRecords.withdrawalSettlement.isDefined)
+                                   DelegatedRewardsDistributor.sumMintedAmountChecked[F] _
+                                 else DelegatedRewardsDistributor.sumMintedAmount[F] _)(
             reservedAddressRewards,
             nodeOperatorRewardsTxs,
             delegatorRewardsMap

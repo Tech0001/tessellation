@@ -1,13 +1,12 @@
 package io.constellationnetwork.currency.l0.snapshot
 
-import cats.Show
-import cats.syntax.show._
+import cats.syntax.all._
+import cats.{Eq, Show}
 
-import scala.collection.immutable.SortedMap
+import scala.collection.immutable.SortedSet
 
+import io.constellationnetwork.currency.l0.snapshot.synchronous._
 import io.constellationnetwork.currency.schema.currency.CurrencySnapshotContext
-import io.constellationnetwork.node.shared.infrastructure.consensus._
-import io.constellationnetwork.node.shared.infrastructure.consensus.state._
 import io.constellationnetwork.node.shared.infrastructure.consensus.trigger.ConsensusTrigger
 import io.constellationnetwork.node.shared.snapshot.currency.CurrencySnapshotArtifact
 import io.constellationnetwork.schema.peer.PeerId
@@ -28,39 +27,38 @@ object schema {
 
   object CurrencyConsensusStep {
     implicit val show: Show[CurrencyConsensusStep] = Show.show {
-      case CollectingFacilities(maybeTrigger, facilitatorsHash, lastSnapshotHash) =>
-        s"CollectingFacilities{maybeTrigger=${maybeTrigger.show}, facilitatorsHash=${facilitatorsHash.show}, lastSnapshotHash=${lastSnapshotHash.show}}"
-      case CollectingProposals(majorityTrigger, proposalArtifactInfo, candidates, facilitatorsHash, lastSnapshotHash) =>
-        s"CollectingProposals{majorityTrigger=${majorityTrigger.show}, proposalArtifactInfo=${proposalArtifactInfo.show}, candidates=${candidates.show}, facilitatorsHash=${facilitatorsHash.show}, lastSnapshotHash=${lastSnapshotHash.show}}"
-      case CollectingSignatures(majorityArtifactInfo, majorityTrigger, candidates, facilitatorsHash, lastSnapshotHash) =>
-        s"CollectingSignatures{majorityArtifactInfo=${majorityArtifactInfo.show}, ${majorityTrigger.show}, candidates=${candidates.show}, facilitatorsHash=${facilitatorsHash.show}, lastSnapshotHash=${lastSnapshotHash.show}}"
-      case CollectingBinarySignatures(_, _, _, majorityTrigger, candidates, facilitatorsHash, lastSnapshotHash) =>
-        s"CollectingBinarySignatures{majorityTrigger=${majorityTrigger.show}, candidates=${candidates.show}, facilitatorsHash=${facilitatorsHash.show}, lastSnapshotHash=${lastSnapshotHash.show}}"
-      case Finished(_, binaryArtifactHash, _, majorityTrigger, candidates, facilitatorsHash, snapshotHash) =>
-        s"Finished{binaryArtifactHash=${binaryArtifactHash}, majorityTrigger=${majorityTrigger.show}, candidates=${candidates.show}, facilitatorsHash=${facilitatorsHash.show}, snapshotHash=${snapshotHash.show}}"
+      case CollectingFacilities(maybeTrigger, facilitatorsHash) =>
+        s"CollectingFacilities{maybeTrigger=${maybeTrigger.show}, facilitatorsHash=${facilitatorsHash.show}}"
+      case CollectingProposals(majorityTrigger, proposalArtifactInfo, candidates, _, facilitatorsHash) =>
+        s"CollectingProposals{majorityTrigger=${majorityTrigger.show}, proposalArtifactInfo=${proposalArtifactInfo.show}, candidates=${candidates.show}, facilitatorsHash=${facilitatorsHash.show}}"
+      case CollectingSignatures(majorityArtifactInfo, majorityTrigger, candidates, _, facilitatorsHash) =>
+        s"CollectingSignatures{majorityArtifactInfo=${majorityArtifactInfo.show}, ${majorityTrigger.show}, candidates=${candidates.show}, facilitatorsHash=${facilitatorsHash.show}}"
+      case CollectingBinarySignatures(_, _, _, majorityTrigger, candidates, _, facilitatorsHash) =>
+        s"CollectingBinarySignatures{majorityTrigger=${majorityTrigger.show}, candidates=${candidates.show}, facilitatorsHash=${facilitatorsHash.show}}"
+      case Finished(_, binaryArtifactHash, _, majorityTrigger, candidates, facilitatorsHash, candidateCursor) =>
+        s"Finished{binaryArtifactHash=${binaryArtifactHash}, majorityTrigger=${majorityTrigger.show}, candidates=${candidates.show}, facilitatorsHash=${facilitatorsHash.show}, candidateCursor=${candidateCursor.show}}"
     }
   }
 
   final case class CollectingFacilities(
     maybeTrigger: Option[ConsensusTrigger],
-    facilitatorsHash: Hash,
-    lastSnapshotHash: Hash
+    facilitatorsHash: Hash
   ) extends CurrencyConsensusStep
 
   final case class CollectingProposals(
     majorityTrigger: ConsensusTrigger,
     proposalArtifactInfo: ArtifactInfo[CurrencySnapshotArtifact, CurrencySnapshotContext],
     candidates: Candidates,
-    facilitatorsHash: Hash,
-    lastSnapshotHash: Hash
+    ownAcceptedEventHashes: SortedSet[Hash],
+    facilitatorsHash: Hash
   ) extends CurrencyConsensusStep
 
   final case class CollectingSignatures(
     majorityArtifactInfo: ArtifactInfo[CurrencySnapshotArtifact, CurrencySnapshotContext],
     majorityTrigger: ConsensusTrigger,
     candidates: Candidates,
-    facilitatorsHash: Hash,
-    lastSnapshotHash: Hash
+    acceptedEventHashes: SortedSet[Hash],
+    facilitatorsHash: Hash
   ) extends CurrencyConsensusStep
 
   final case class CollectingBinarySignatures(
@@ -69,11 +67,11 @@ object schema {
     binary: StateChannelSnapshotBinary,
     majorityTrigger: ConsensusTrigger,
     candidates: Candidates,
-    facilitatorsHash: Hash,
-    lastSnapshotHash: Hash
+    acceptedEventHashes: SortedSet[Hash],
+    facilitatorsHash: Hash
   ) extends CurrencyConsensusStep
 
-  @derive(encoder, decoder, eqv)
+  @derive(encoder, decoder)
   final case class Finished(
     signedMajorityArtifact: Signed[CurrencySnapshotArtifact],
     binaryArtifactHash: Hash,
@@ -81,8 +79,25 @@ object schema {
     majorityTrigger: ConsensusTrigger,
     candidates: Candidates,
     facilitatorsHash: Hash,
-    snapshotHash: Hash
+    candidateCursor: Option[PeerId]
   ) extends CurrencyConsensusStep
+
+  object Finished {
+
+    /** Public Currency binary content embeds the complete signed artifact, so randomized proof bytes are part of the exact restart identity
+      * even though repository-wide `Signed[A]` equality is value-oriented.
+      */
+    implicit val eqInstance: Eq[Finished] = Eq.instance { (left, right) =>
+      left.signedMajorityArtifact.value === right.signedMajorityArtifact.value &&
+      left.signedMajorityArtifact.proofs === right.signedMajorityArtifact.proofs &&
+      left.binaryArtifactHash === right.binaryArtifactHash &&
+      left.context === right.context &&
+      left.majorityTrigger === right.majorityTrigger &&
+      left.candidates === right.candidates &&
+      left.facilitatorsHash === right.facilitatorsHash &&
+      left.candidateCursor === right.candidateCursor
+    }
+  }
 
   @derive(encoder, decoder, eqv, show)
   sealed trait CurrencyConsensusKind
@@ -102,15 +117,8 @@ object schema {
     facilitators: Facilitators,
     removedFacilitators: RemovedFacilitators,
     withdrawnFacilitators: WithdrawnFacilitators,
-    eligibleFacilitators: EligibleFacilitators,
-    finished: Finished,
-    removalPenalties: SortedMap[PeerId, Int] = SortedMap.empty,
-    peerQuality: SortedMap[PeerId, (Int, Int)] = SortedMap.empty
-  ) {
-    def eligibleOrFacilitators: List[PeerId] =
-      if (eligibleFacilitators.value.nonEmpty) eligibleFacilitators.value
-      else facilitators.value
-  }
+    finished: Finished
+  )
 
   object CurrencyConsensusOutcome {
     implicit val _artifact: Lens[CurrencyConsensusOutcome, Signed[CurrencySnapshotArtifact]] =

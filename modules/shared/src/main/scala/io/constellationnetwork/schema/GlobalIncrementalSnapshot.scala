@@ -14,6 +14,7 @@ import io.constellationnetwork.schema.ID.Id
 import io.constellationnetwork.schema.address.Address
 import io.constellationnetwork.schema.artifact.{SharedArtifact, SpendAction}
 import io.constellationnetwork.schema.balance.{Amount, Balance}
+import io.constellationnetwork.schema.consensus.CertifiedLineageEvidenceV1
 import io.constellationnetwork.schema.delegatedStake.UpdateDelegatedStake
 import io.constellationnetwork.schema.epoch.EpochProgress
 import io.constellationnetwork.schema.height.{Height, SubHeight}
@@ -76,6 +77,7 @@ case class GlobalIncrementalSnapshotV1(
       Some(SortedMap.empty),
       Some(SortedMap.empty),
       Some(SortedMap.empty),
+      None,
       version
     )
 }
@@ -107,7 +109,7 @@ case class GlobalIncrementalSnapshot(
   blocks: SortedSet[BlockAsActiveTip],
   stateChannelSnapshots: SortedMap[Address, NonEmptyList[Signed[StateChannelSnapshotBinary]]],
   rewards: SortedSet[RewardTransaction],
-  delegateRewards: Option[SortedMap[PeerId, Map[Address, Amount]]],
+  delegateRewards: Option[SortedMap[PeerId, SortedMap[Address, Amount]]],
   epochProgress: EpochProgress,
   nextFacilitators: NonEmptyList[PeerId],
   tips: SnapshotTips,
@@ -121,7 +123,18 @@ case class GlobalIncrementalSnapshot(
   delegatedStakesWithdrawals: Option[SortedMap[Address, List[Signed[UpdateDelegatedStake.Withdraw]]]],
   activeNodeCollaterals: Option[SortedMap[Address, List[Signed[UpdateNodeCollateral.Create]]]],
   nodeCollateralWithdrawals: Option[SortedMap[Address, List[Signed[UpdateNodeCollateral.Withdraw]]]],
-  version: SnapshotVersion = SnapshotVersion("0.0.1")
+  // v20: snapshot of the prev round's consensus-derived peer-behavior counters.
+  // `None` for pre-v20 snapshots in storage and during conversions that have no
+  // outcome to carry forward (V1 conversion, fromGlobalSnapshot at chain start).
+  // Populated by the leader from `state.lastOutcome` and re-derived identically by
+  // every validator -- determinism follows from the per-round outcome being
+  // consensus-agreed.
+  peerHistory: Option[ConsensusOperationalState] = None,
+  version: SnapshotVersion = SnapshotVersion("0.0.1"),
+  // v35: the child carries the complete certificate for its public parent.
+  // Trailing/optional preserves pre-v35 decoding; certified validation, not the
+  // decoder, makes it mandatory after an independently trusted root.
+  certifiedLineage: Option[CertifiedLineageEvidenceV1] = None
 ) extends IncrementalSnapshot[GlobalSnapshotStateProof]
 
 object GlobalIncrementalSnapshot {
@@ -151,7 +164,8 @@ object GlobalIncrementalSnapshot {
         Some(SortedMap.empty),
         Some(SortedMap.empty),
         Some(SortedMap.empty),
-        Some(SortedMap.empty)
+        Some(SortedMap.empty),
+        None
       )
     }
   }

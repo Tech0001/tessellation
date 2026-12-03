@@ -18,13 +18,12 @@ import io.constellationnetwork.ext.crypto._
 import io.constellationnetwork.node.shared.domain.block.processing.{BlockAcceptanceResult, deprecationThreshold}
 import io.constellationnetwork.node.shared.domain.consensus.ConsensusFunctions
 import io.constellationnetwork.node.shared.domain.consensus.ConsensusFunctions.InvalidArtifact
-import io.constellationnetwork.node.shared.domain.fork.ForkInfo
-import io.constellationnetwork.node.shared.domain.gossip.Gossip
 import io.constellationnetwork.node.shared.domain.snapshot.services.GlobalL0Service
 import io.constellationnetwork.node.shared.infrastructure.consensus.trigger.ConsensusTrigger
 import io.constellationnetwork.schema._
 import io.constellationnetwork.schema.address.Address
 import io.constellationnetwork.schema.balance.{Amount, Balance}
+import io.constellationnetwork.schema.consensus.CertifiedLineageEvidenceV1
 import io.constellationnetwork.schema.height.{Height, SubHeight}
 import io.constellationnetwork.schema.peer.PeerId
 import io.constellationnetwork.schema.snapshot.Snapshot
@@ -40,6 +39,7 @@ case class InvalidHeight(lastHeight: Height, currentHeight: Height) extends NoSt
 case object NoTipsRemaining extends NoStackTrace
 case class GlobalArtifactMismatch(expected: GlobalIncrementalSnapshot, found: GlobalIncrementalSnapshot) extends InvalidArtifact
 case class CurrencyArtifactMismatch(errors: List[CurrencySnapshotValidationError]) extends InvalidArtifact
+case class CertifiedLineageInvalid(reason: String) extends InvalidArtifact
 
 abstract class SnapshotConsensusFunctions[
   F[_]: Async: SecurityProvider,
@@ -56,10 +56,16 @@ abstract class SnapshotConsensusFunctions[
 
   def triggerPredicate(event: Event): Boolean = true
 
-  def facilitatorFilter(lastSignedArtifact: Signed[Artifact], lastContext: Context, peerId: peer.PeerId): F[Boolean] =
+  /** Context-only eligibility projection shared by round creation and certified next-round validation. Artifact proofs never participate in
+    * collateral eligibility; exposing the actual dependency prevents callers from inventing placeholder signatures just to reuse policy.
+    */
+  def facilitatorEligible(context: Context, peerId: peer.PeerId): F[Boolean] =
     peerId.toAddress[F].flatMap { address =>
-      getBalance(lastContext, address).map(_.satisfiesCollateral(getRequiredCollateral))
+      getBalance(context, address).map(_.satisfiesCollateral(getRequiredCollateral))
     }
+
+  def facilitatorFilter(lastSignedArtifact: Signed[Artifact], lastContext: Context, peerId: peer.PeerId): F[Boolean] =
+    facilitatorEligible(lastContext, peerId)
 
   def validateArtifact(
     lastSignedArtifact: Signed[Artifact],
@@ -67,7 +73,9 @@ abstract class SnapshotConsensusFunctions[
     trigger: ConsensusTrigger,
     artifact: Artifact,
     facilitators: Set[PeerId],
-    getGlobalSnapshotByOrdinal: SnapshotOrdinal => F[Option[Hashed[GlobalIncrementalSnapshot]]]
+    getGlobalSnapshotByOrdinal: SnapshotOrdinal => F[Option[Hashed[GlobalIncrementalSnapshot]]],
+    peerHistory: Option[ConsensusOperationalState] = None,
+    certifiedLineage: Option[CertifiedLineageEvidenceV1] = None
   )(implicit hasher: Hasher[F]): F[Either[InvalidArtifact, (Artifact, Context)]]
 
   protected def getUpdatedTips(
@@ -125,12 +133,4 @@ abstract class SnapshotConsensusFunctions[
     } yield (height, subHeight)
   }
 
-}
-
-object SnapshotConsensusFunctions {
-  def gossipForkInfo[F[_]: MonadThrow: Hasher, Artifact <: Snapshot: Encoder](
-    gossip: Gossip[F],
-    signed: Signed[Artifact]
-  ): F[Unit] =
-    signed.hash.flatMap(h => gossip.spread(ForkInfo(signed.value.ordinal, h)))
 }

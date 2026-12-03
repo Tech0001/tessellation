@@ -1,7 +1,5 @@
 package io.constellationnetwork.dag.l0.infrastructure.snapshot
 
-import java.nio.file.NoSuchFileException
-
 import cats.Parallel
 import cats.effect.Async
 import cats.syntax.all._
@@ -10,11 +8,9 @@ import io.constellationnetwork.cutoff.{LogarithmicOrdinalCutoff, OrdinalCutoff}
 import io.constellationnetwork.dag.l0.domain.snapshot.storages.SnapshotDownloadStorage
 import io.constellationnetwork.json.JsonSerializer
 import io.constellationnetwork.kryo.KryoSerializer
-import io.constellationnetwork.node.shared.infrastructure.snapshot.storage.{
-  CombinedSnapshotCheckpointFileSystemStorage,
-  SnapshotInfoLocalFileSystemStorage,
-  SnapshotLocalFileSystemStorage
-}
+import io.constellationnetwork.node.shared.domain.snapshot.programs.SnapshotFailure
+import io.constellationnetwork.node.shared.infrastructure.metrics.Metrics
+import io.constellationnetwork.node.shared.infrastructure.snapshot.storage._
 import io.constellationnetwork.schema._
 import io.constellationnetwork.schema.mpt.GlobalStateConverter.syntax._
 import io.constellationnetwork.schema.mpt.{GlobalStateKey, MptStore}
@@ -23,11 +19,12 @@ import io.constellationnetwork.security.hash.Hash
 import io.constellationnetwork.security.signature.Signed
 import io.constellationnetwork.validator.StateProofValidator
 
+import eu.timepit.refined.auto._
 import io.circe.Json
 import org.typelevel.log4cats.slf4j.Slf4jLogger
 
 object SnapshotDownloadStorage {
-  def make[F[_]: Async: Parallel: HasherSelector: KryoSerializer: JsonSerializer](
+  def make[F[_]: Async: Parallel: HasherSelector: KryoSerializer: JsonSerializer: Metrics](
     tmpStorage: SnapshotLocalFileSystemStorage[F, GlobalIncrementalSnapshot],
     persistedStorage: SnapshotLocalFileSystemStorage[F, GlobalIncrementalSnapshot],
     fullGlobalSnapshotStorage: SnapshotLocalFileSystemStorage[F, GlobalSnapshot],
@@ -39,7 +36,8 @@ object SnapshotDownloadStorage {
       GlobalSnapshotInfo
     ],
     hashSelect: HashSelect,
-    mptStore: MptStore[F, GlobalStateKey]
+    mptStore: MptStore[F, GlobalStateKey],
+    protectedSnapshotInfoOrdinals: Set[SnapshotOrdinal] = Set.empty
   )(
     implicit globalStateProofSelector: GlobalStateProofSelector
   ): SnapshotDownloadStorage[F] =
@@ -51,6 +49,14 @@ object SnapshotDownloadStorage {
 
       private val validator = StateProofValidator.forGlobal(Some(mptStore.underlying))
       private val builder = GlobalSnapshotInfo.stateProofBuilder(Some(mptStore.underlying))
+
+      private def readSnapshotInfo(
+        ordinal: SnapshotOrdinal
+      ): F[Option[Either[GlobalSnapshotInfoV2, GlobalSnapshotInfo]]] =
+        hashSelect.select(ordinal) match {
+          case JsonHash => snapshotInfoStorage.read(ordinal).map(_.map(_.asRight[GlobalSnapshotInfoV2]))
+          case KryoHash => snapshotInfoKryoStorage.read(ordinal).map(_.map(_.asLeft[GlobalSnapshotInfo]))
+        }
 
       def readPersisted(ordinal: SnapshotOrdinal): F[Option[Signed[GlobalIncrementalSnapshot]]] = persistedStorage.read(ordinal)
 
@@ -66,7 +72,57 @@ object SnapshotDownloadStorage {
 
       def deletePersisted(ordinal: SnapshotOrdinal): F[Unit] = persistedStorage.delete(ordinal)
 
-      def isPersisted(hash: Hash): F[Boolean] = persistedStorage.exists(hash)
+      def ensurePersistedAnchor(hash: Hash, ordinal: SnapshotOrdinal)(implicit hasher: Hasher[F]): F[Boolean] =
+        persistedStorage
+          .ensureOrdinalLink(hash, ordinal)
+          .flatMap { status =>
+            def record(outcome: String): F[Unit] =
+              Metrics[F].incrementCounter(
+                "dag_download_persisted_anchor_total",
+                Seq(Metrics.unsafeLabelName("outcome") -> outcome)
+              )
+
+            val observe = status match {
+              case SnapshotLocalFileSystemStorage.OrdinalLinkStatus.Linked | SnapshotLocalFileSystemStorage.OrdinalLinkStatus.Missing |
+                  _: SnapshotLocalFileSystemStorage.OrdinalLinkStatus.OrdinalOccupied =>
+                Async[F].unit
+              case SnapshotLocalFileSystemStorage.OrdinalLinkStatus.Repaired =>
+                logger.warn(
+                  s"[ensurePersistedAnchor] repaired missing ordinal hardlink for ordinal=${ordinal.show} hash=${hash.value.take(8)}"
+                ) >> Metrics[F].incrementCounter("dag_download_persisted_hardlink_repaired_total")
+              case other =>
+                logger.warn(
+                  s"[ensurePersistedAnchor] rejected unusable persisted anchor ordinal=${ordinal.show} hash=${hash.value.take(8)} " +
+                    s"reason=${other.label}"
+                )
+            }
+
+            if (!status.usable) {
+              val metric = status match {
+                // Missing hashes and occupied fork ordinals are the normal backward-walk path;
+                // counting every one would obscure the repair/corruption signals.
+                case SnapshotLocalFileSystemStorage.OrdinalLinkStatus.Missing |
+                    _: SnapshotLocalFileSystemStorage.OrdinalLinkStatus.OrdinalOccupied =>
+                  Async[F].unit
+                case other => record(other.label)
+              }
+              observe >> metric.as(false)
+            } else
+              // Do not call hasCorrectSnapshotInfo here: its MPT-backed proof builder assumes the
+              // replay anchor has already been installed. At walk-back time we only require an
+              // exact info entry; readCombined performs the full proof validation after syncing
+              // that candidate's state, and discards a mismatch before replay.
+              hasSnapshotInfo(ordinal).flatMap { usable =>
+                val outcome = if (usable) status.label else "snapshot_info_missing"
+                observe >> record(outcome).as(usable)
+              }
+          }
+
+      private def hasSnapshotInfo(ordinal: SnapshotOrdinal): F[Boolean] =
+        hashSelect.select(ordinal) match {
+          case JsonHash => snapshotInfoStorage.read(ordinal).map(_.isDefined)
+          case KryoHash => snapshotInfoKryoStorage.read(ordinal).map(_.isDefined)
+        }
 
       def hasCorrectSnapshotInfo(
         ordinal: SnapshotOrdinal,
@@ -91,13 +147,8 @@ object SnapshotDownloadStorage {
       )(
         implicit hasher: Hasher[F],
         stateProofSelector: StateProofSelector
-      ): F[Option[(Signed[GlobalIncrementalSnapshot], GlobalSnapshotInfo)]] = {
-        val maybeInfo = hashSelect.select(ordinal) match {
-          case JsonHash => snapshotInfoStorage.read(ordinal).map(_.map(_.asRight[GlobalSnapshotInfoV2]))
-          case KryoHash => snapshotInfoKryoStorage.read(ordinal).map(_.map(_.asLeft[GlobalSnapshotInfo]))
-        }
-
-        (readPersisted(ordinal).flatMap(_.traverse(_.toHashed)), maybeInfo).tupled.map(_.tupled).flatMap {
+      ): F[Option[(Signed[GlobalIncrementalSnapshot], GlobalSnapshotInfo)]] =
+        (readPersisted(ordinal).flatMap(_.traverse(_.toHashed)), readSnapshotInfo(ordinal)).tupled.map(_.tupled).flatMap {
           case Some((snapshot, info)) =>
             for {
               // Use syncFullIfNeeded for atomic sync - avoids redundant syncs if already at this ordinal
@@ -113,17 +164,71 @@ object SnapshotDownloadStorage {
                   validator.validate(snapshot, gsi).map(_.isValid)
               }).ifM(
                 (snapshot.signed, info.leftMap(_.toGlobalSnapshotInfo).fold(identity, identity)).some.pure[F],
-                new Exception("Persisted snapshot info does not match the persisted snapshot")
-                  .raiseError[F, Option[(Signed[GlobalIncrementalSnapshot], GlobalSnapshotInfo)]]
+                // Self-heal: persisted (snapshot, info) at this ordinal don't agree on the state proof.
+                // Causes include MPT drift, stale rollback artifacts, or cross-version persistence. The
+                // pair is unrecoverable in place -- delete both files and return None so the caller falls
+                // back to genesis re-download. Safe because canonical state is always re-fetchable from
+                // source nodes; the alternative (raise + cycle WFD<->DLI forever) wedges the peer.
+                logger.warn(
+                  s"[readCombined] persisted (snapshot, info) at ordinal=${ordinal.show} state-proof mismatch -- " +
+                    s"discarding both files for fresh re-download"
+                ) >>
+                  Metrics[F]
+                    .incrementCounter("dag_download_persisted_state_self_heal_total", Seq.empty) >>
+                  snapshotInfoStorage.delete(ordinal).handleErrorWith {
+                    case _: java.nio.file.NoSuchFileException => Async[F].unit
+                    case err =>
+                      logger.warn(err)(s"[readCombined] failed to delete persisted info (json) at ordinal=${ordinal.show}")
+                  } >>
+                  snapshotInfoKryoStorage.delete(ordinal).handleErrorWith {
+                    case _: java.nio.file.NoSuchFileException => Async[F].unit
+                    case err =>
+                      logger.warn(err)(s"[readCombined] failed to delete persisted info (kryo) at ordinal=${ordinal.show}")
+                  } >>
+                  persistedStorage.delete(ordinal).handleErrorWith {
+                    case _: java.nio.file.NoSuchFileException => Async[F].unit
+                    case err =>
+                      logger.warn(err)(s"[readCombined] failed to delete persisted snapshot at ordinal=${ordinal.show}")
+                  } >>
+                  none[(Signed[GlobalIncrementalSnapshot], GlobalSnapshotInfo)].pure[F]
               )
             } yield result
           case _ => none[(Signed[GlobalIncrementalSnapshot], GlobalSnapshotInfo)].pure[F]
         }
-      }
+      def readCombinedValidated(
+        ordinal: SnapshotOrdinal
+      )(
+        implicit hasher: Hasher[F],
+        stateProofSelector: StateProofSelector
+      ): F[Option[(Signed[GlobalIncrementalSnapshot], GlobalSnapshotInfo)]] =
+        readCombinedValidatedAtProofOrdinal(ordinal, ordinal)
+
+      def readCombinedValidatedAtProofOrdinal(
+        ordinal: SnapshotOrdinal,
+        proofOrdinal: SnapshotOrdinal
+      )(
+        implicit hasher: Hasher[F],
+        stateProofSelector: StateProofSelector
+      ): F[Option[(Signed[GlobalIncrementalSnapshot], GlobalSnapshotInfo)]] =
+        (readPersisted(ordinal).flatMap(_.traverse(_.toHashed)), readSnapshotInfo(ordinal)).tupled.map(_.tupled).flatMap {
+          case Some((snapshot, info)) =>
+            (info match {
+              case Left(infoV2) =>
+                infoV2.stateProof(proofOrdinal).flatMap(proof => StateProofValidator.validateProof(snapshot, proof).map(_.isValid))
+              case Right(gsi) =>
+                gsi.stateProof(proofOrdinal).flatMap(proof => StateProofValidator.validateProof(snapshot, proof).map(_.isValid))
+            }).map {
+              case true  => (snapshot.signed, info.leftMap(_.toGlobalSnapshotInfo).fold(identity, identity)).some
+              case false => none[(Signed[GlobalIncrementalSnapshot], GlobalSnapshotInfo)]
+            }
+          case None => none[(Signed[GlobalIncrementalSnapshot], GlobalSnapshotInfo)].pure[F]
+        }
 
       def persistSnapshotInfoWithCutoff(ordinal: SnapshotOrdinal, info: GlobalSnapshotInfo): F[Unit] =
         snapshotInfoStorage.write(ordinal, info) >> {
-          val toKeep = cutoffLogic.cutoff(SnapshotOrdinal.MinValue, ordinal)
+          // A later restart must still be able to authenticate the v35 activation parent.
+          // Download replay and live snapshot persistence therefore share the same explicit pin.
+          val toKeep = cutoffLogic.cutoff(SnapshotOrdinal.MinValue, ordinal) ++ protectedSnapshotInfoOrdinals
 
           snapshotInfoStorage.listStoredOrdinals.flatMap {
             _.compile.toList
@@ -137,7 +242,8 @@ object SnapshotDownloadStorage {
 
       def moveTmpToPersisted(snapshot: Signed[GlobalIncrementalSnapshot]): F[Unit] =
         HasherSelector[F].withCurrent { implicit hasher =>
-          persistedStorage.getPath(snapshot).flatMap(tmpStorage.moveByOrdinal(snapshot, _) >> persistedStorage.link(snapshot))
+          persistedStorage.replaceForRecovery(snapshot) >>
+            tmpStorage.delete(snapshot.ordinal)
         }
 
       def readGenesis(ordinal: SnapshotOrdinal): F[Option[Signed[GlobalSnapshot]]] = fullGlobalSnapshotStorage.read(ordinal)
@@ -164,17 +270,70 @@ object SnapshotDownloadStorage {
 
         val cleanupAboveOrdinal = persistedStorage.cleanupAboveOrdinal(ordinal, movePersistedToTmp)
 
+        // Bounded last-resort deletion if a concurrently recreated or malformed ordinal index
+        // survives the normal cleanup. The normal path unlinks unreadable future ordinals and
+        // moves hashes identified by valid future ordinal indexes. Hash-only objects may remain;
+        // their presence does not establish canonicality. A max-iteration cap prevents an infinite
+        // loop on permission errors.
+        val maxFallbackIterations = 3
+
+        def fallbackDirectDelete: F[Long] =
+          persistedStorage
+            .findAbove(ordinal)
+            .evalMap { file =>
+              file.name.toLongOption.flatMap(SnapshotOrdinal(_)) match {
+                case Some(ord) =>
+                  persistedStorage.delete(ord).handleErrorWith {
+                    case _: java.nio.file.NoSuchFileException => Async[F].unit
+                    case err =>
+                      logger.warn(err)(s"[cleanupAbove] fallback delete failed for ordinal=${ord.show}")
+                  }
+                case None =>
+                  logger.debug(s"[cleanupAbove] skipping non-ordinal file in fallback: ${file.pathAsString}")
+              }
+            }
+            .compile
+            .drain >>
+            persistedStorage.findAbove(ordinal).compile.count
+
+        def fallbackLoop(iteration: Int): F[Long] =
+          fallbackDirectDelete.flatMap { remaining =>
+            if (remaining === 0L || iteration >= maxFallbackIterations) remaining.pure[F]
+            else
+              logger.warn(
+                s"[cleanupAbove] fallback iteration=$iteration still has $remaining files; retrying (max=$maxFallbackIterations)"
+              ) >> fallbackLoop(iteration + 1)
+          }
+
         val verify = for {
           remainingFiles <- persistedStorage
             .findAbove(ordinal)
             .compile
             .count
 
+          // Always update the gauge so /metrics on a remote community peer can answer
+          // "how many snapshot ordinal indexes refused to clean up?" without log access. 0 on success.
+          _ <- Metrics[F].updateGauge("dag_download_cleanup_remaining_files", remainingFiles.toDouble)
+
           _ <-
             if (remainingFiles > 0) {
-              throw new RuntimeException(s"Cleanup incomplete: $remainingFiles files still remain above ordinal ${ordinal.show}")
+              logger.warn(
+                s"[cleanupAbove] $remainingFiles snapshot ordinal indexes remain above ordinal=${ordinal.show} after standard cleanup; " +
+                  s"attempting fallback direct deletion"
+              ) >>
+                Metrics[F].incrementCounter("dag_download_cleanup_fallback_total", Seq.empty) >>
+                fallbackLoop(iteration = 1).flatMap { stillRemaining =>
+                  Metrics[F].updateGauge("dag_download_cleanup_remaining_files", stillRemaining.toDouble) >> {
+                    if (stillRemaining > 0L)
+                      Async[F].raiseError[Unit](SnapshotFailure.CleanupIncomplete(stillRemaining, ordinal))
+                    else
+                      logger.info(
+                        s"[cleanupAbove] fallback succeeded: removed $remainingFiles snapshot ordinal indexes above ${ordinal.show}"
+                      )
+                  }
+                }
             } else {
-              logger.info(s"Cleanup successful: No files remain above ordinal ${ordinal.show}")
+              logger.info(s"Cleanup successful: No snapshot ordinal indexes remain above ordinal ${ordinal.show}")
             }
         } yield ()
 

@@ -21,7 +21,8 @@ up *extra_args:
 	@just _check_deps
 	@bash docker/bin/compose-runner.sh --up {{ extra_args }}
 
-# Destroy test environment. Use --remote=n0,n1,n2 for remote nodes, --clean to wipe data.
+# Destroy the local test environment while preserving host-mounted nodes/ data and logs.
+# For remote nodes, --clean additionally wipes remote data; it has no extra local effect.
 down *extra_args:
 	@bash docker/bin/compose-runner-down.sh {{ extra_args }}
 
@@ -29,6 +30,12 @@ down *extra_args:
 build *extra_args:
 	@just _check_deps
 	@bash docker/bin/compose-runner.sh --build {{ extra_args }}
+
+# Deploy a full cluster for an environment with one command (testnet => release/testnet
+# branches for tessellation + snapshot-streaming, increase_delegated_stakes for block_explorer).
+# Builds node software from the env's git ref, then deploys nodes + streaming + monitoring.
+deploy env="testnet" *args:
+	@bash deploy/deploy-cluster.sh {{ env }} {{ args }}
 
 purge-docker:
 	@bash docker/bin/purge-docker.sh

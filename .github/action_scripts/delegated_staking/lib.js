@@ -15,7 +15,8 @@ const {
 
 const checkOk = (response) => {
   if (response.status !== 200) {
-    throw new Error(`Node returned ${response.status} instead of 200`)
+    const body = response.data !== undefined ? JSON.stringify(response.data) : (response.body || '')
+    throw new Error(`Node returned ${response.status} instead of 200: ${String(body).slice(0, 300)}`)
   }
 }
 
@@ -29,8 +30,36 @@ const dagToDatum = (dag) => {
   return Math.round(dag * 1e8)
 }
 
+// Resolve a node operator's key file across environments, in priority order:
+// 1. NODE_KEYS_DIR env var (set by the nightly E2E workflow); layout <dir>/<index>/id_ecdsa.hex.
+// 2. CI Euclid cluster keys staged under ../../code/hypergraph/dag-l0/<name>/id_ecdsa.hex.
+// 3. The bundled keys/ fixtures (genesis-node.hex, validator-N-node.hex) for local runs.
+const resolveNodeKeyPath = (name, index) => {
+  const runEnv = process.env.RUN_ENV || 'ci'
+  const keysDir = process.env.NODE_KEYS_DIR
+  if (keysDir) {
+    const resolved = path.isAbsolute(keysDir)
+      ? keysDir
+      : path.resolve(__dirname, '../../..', keysDir)
+    return path.join(resolved, String(index), 'id_ecdsa.hex')
+  }
+  if (runEnv === 'ci') {
+    return `../../code/hypergraph/dag-l0/${name}/id_ecdsa.hex`
+  }
+  const localFile = name === 'genesis-node' ? 'genesis-node.hex' : `${name}-node.hex`
+  return path.join(__dirname, 'keys', localFile)
+}
+
 function getPrivateKeyAndNodeIdFromFile(filePath) {
-  const privateKeyHex = fs.readFileSync(filePath, 'utf8').trim()
+  let privateKeyHex
+  try {
+    privateKeyHex = fs.readFileSync(filePath, 'utf8').trim()
+  } catch (error) {
+    throw new Error(
+      `Unable to read node key file at "${filePath}" (resolved from cwd "${process.cwd()}"): ${error.message}. ` +
+        'Check NODE_KEYS_DIR / RUN_ENV and that the cluster keys were staged.',
+    )
+  }
 
   const privateKeyBuffer = Buffer.from(privateKeyHex, 'hex')
 
@@ -48,37 +77,6 @@ function getPrivateKeyAndNodeIdFromFile(filePath) {
     console.error('Error processing the private key:', error)
     throw error
   }
-}
-
-/**
- * Resolve a node key file path across environments:
- * - NODE_KEYS_DIR env var (e.g., nightly CI pointing to docker/config/local-test-keys)
- * - CI Docker volume mounts (../../code/hypergraph/dag-l0/<node>/id_ecdsa.hex)
- * - Local Euclid keys (delegated_staking/keys/<name>.hex)
- *
- * @param {string} nodeName - e.g., 'genesis-node', 'validator-1', 'validator-2'
- * @param {number} nodeIndex - e.g., 0, 1, 2 (for NODE_KEYS_DIR layout)
- * @returns {string} resolved file path
- */
-function resolveNodeKeyPath(nodeName, nodeIndex) {
-  const runEnv = process.env.RUN_ENV || 'ci'
-  const keysDir = process.env.NODE_KEYS_DIR
-
-  if (keysDir) {
-    const resolved = path.isAbsolute(keysDir) ? keysDir : path.resolve(__dirname, '../../..', keysDir)
-    return path.join(resolved, String(nodeIndex), 'id_ecdsa.hex')
-  }
-
-  if (runEnv === 'ci') {
-    return `../../code/hypergraph/dag-l0/${nodeName}/id_ecdsa.hex`
-  }
-
-  const localNames = {
-    'genesis-node': 'genesis-node.hex',
-    'validator-1': 'validator-1-node.hex',
-    'validator-2': 'validator-2-node.hex',
-  }
-  return path.join(__dirname, 'keys', localNames[nodeName] || `${nodeName}.hex`)
 }
 
 const postNodeParamsNodeId = async (
@@ -283,8 +281,32 @@ const createTokenLock = async (account, urls, lockAmount, replaceRef = null, rep
     throw new Error('Failed to create TokenLock')
   }
 
+  // Fresh locks: confirm GL0 inclusion ordinal-awarely before the wall-clock balance check below. A fresh lock
+  // can race the dag-L1 token-lock MPT (it trails GL0 by ~1 ordinal), so the balance only drops once the L1
+  // catches up; waiting on ordinal progress avoids a wall-clock timeout. Replacements change the active-lock
+  // hash (a /token-locks TOCTOU), so they rely on the replacement-retry / stake-ref path instead.
+  if (!replaceRef) {
+    await waitForTokenLockInclusion(urls, account.address, hash)
+  }
+
+  // The account may hold active delegated stakes that accrue reward credits during
+  // the wait, so its balance can sit ABOVE the exact post-lock value (rewards only
+  // ever add). Require the balance to have dropped by ~the locked amount (confirming
+  // the lock applied) while tolerating upward drift from accrued rewards, plus a small
+  // rounding slack for 1-datum discrepancies seen in reward math.
+  const expectedAfterLock = initialBalance - lockAmount + replaceBalance
+  const lockDelta = lockAmount - replaceBalance
+  const rewardTolerance = Math.max(1, Math.floor(lockDelta / 2))
+  const roundingSlack = 10
   await withRetry(
-    async () => assertBalanceChange(account, initialBalance - lockAmount + replaceBalance),
+    async () => {
+      const balance = dagToDatum(await account.getBalance())
+      if (balance < expectedAfterLock - roundingSlack || balance > expectedAfterLock + rewardTolerance) {
+        throw new Error(
+          `Balance after token lock = ${balance}, expected within [${expectedAfterLock}, ${expectedAfterLock + rewardTolerance}] (tolerating accrued rewards)`,
+        )
+      }
+    },
     {
       name: 'assertBalanceChangeAfterTokenLock',
       maxAttempts: 60,
@@ -296,12 +318,12 @@ const createTokenLock = async (account, urls, lockAmount, replaceRef = null, rep
   return hash
 }
 
-const assertBalanceChange = async (account, expectedBalanceDatum) => {
+const assertBalanceChange = async (account, expectedBalanceDatum, tolerance = 0) => {
   const balance = dagToDatum(await account.getBalance())
 
-  if (balance !== expectedBalanceDatum) {
+  if (Math.abs(balance - expectedBalanceDatum) > tolerance) {
     throw new Error(
-      `Invalid balance: Expected balance to be ${expectedBalanceDatum} but got ${balance}`,
+      `Invalid balance: Expected balance to be ${expectedBalanceDatum}${tolerance ? ` (±${tolerance})` : ''} but got ${balance}`,
     )
   }
 }

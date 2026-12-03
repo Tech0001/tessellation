@@ -1,7 +1,5 @@
 package io.constellationnetwork.currency.l0.infrastructure.snapshot
 
-import java.nio.file.NoSuchFileException
-
 import cats.effect.Async
 import cats.syntax.all._
 
@@ -10,6 +8,7 @@ import scala.util.control.NoStackTrace
 import io.constellationnetwork.currency.l0.domain.snapshot.storages.CurrencySnapshotCleanupStorage
 import io.constellationnetwork.currency.schema.currency.{CurrencyIncrementalSnapshot, CurrencySnapshotInfo, CurrencySnapshotStateProof}
 import io.constellationnetwork.kryo.KryoSerializer
+import io.constellationnetwork.node.shared.domain.snapshot.programs.SnapshotFailure
 import io.constellationnetwork.node.shared.infrastructure.snapshot.storage.{
   SnapshotInfoLocalFileSystemStorage,
   SnapshotLocalFileSystemStorage
@@ -30,11 +29,16 @@ object CurrencySnapshotCleanupStorage {
       case object CurrencyCleanupError extends NoStackTrace
 
       def deletePersisted(hash: Hash, ordinal: SnapshotOrdinal): F[Unit] =
-        persistedStorage.delete(ordinal) >>
-          persistedStorage.delete(hash)
+        // Remove the content-addressed path first. Both indexes are hardlinks,
+        // so the ordinal still owns readable bytes if the process dies between
+        // deletes and a retry can rediscover/recompute the same hash. Deleting
+        // the ordinal first would lose the known cleanup target on retry.
+        persistedStorage.delete(hash) >>
+          persistedStorage.delete(ordinal)
 
-      def cleanupAbove(
-        ordinal: SnapshotOrdinal
+      private def cleanup(
+        ordinal: SnapshotOrdinal,
+        anchorHash: Option[Hash]
       )(implicit hs: HasherSelector[F]): F[Unit] = {
         val deleteSnapshotInfo = for {
           _ <- logger.info(s"Starting cleanup above ordinal ${ordinal.show}")
@@ -47,8 +51,10 @@ object CurrencySnapshotCleanupStorage {
           _ <- logger.info(s"Successfully deleted snapshot_info files above ordinal ${ordinal.show}")
         } yield ()
 
-        val cleanupAboveOrdinal = persistedStorage
-          .cleanupAboveOrdinal(ordinal, deletePersisted)
+        val cleanupAboveOrdinal = anchorHash
+          .fold(persistedStorage.cleanupAboveOrdinal(ordinal, deletePersisted))(
+            persistedStorage.cleanupCanonicalSuffix(ordinal, _, deletePersisted)
+          )
           .handleErrorWith {
             case _: java.nio.file.NoSuchFileException =>
               // Files already cleaned up - not an error
@@ -65,12 +71,10 @@ object CurrencySnapshotCleanupStorage {
             .count
             .flatMap { remainingFiles =>
               if (remainingFiles > 0) {
-                logger.error(s"Cleanup incomplete: $remainingFiles files still remain above ordinal ${ordinal.show}") >>
-                  Async[F].raiseError[Unit](
-                    new IllegalStateException(s"Cleanup incomplete: $remainingFiles files still remain above ordinal ${ordinal.show}")
-                  )
+                logger.error(s"Cleanup incomplete: $remainingFiles snapshot ordinal indexes still remain above ordinal ${ordinal.show}") >>
+                  Async[F].raiseError[Unit](SnapshotFailure.CleanupIncomplete(remainingFiles, ordinal))
               } else {
-                logger.info(s"Cleanup successful: No files remain above ordinal ${ordinal.show}") >> ().pure
+                logger.info(s"Cleanup successful: No snapshot ordinal indexes remain above ordinal ${ordinal.show}") >> ().pure
               }
             }
 
@@ -78,5 +82,11 @@ object CurrencySnapshotCleanupStorage {
           cleanupAboveOrdinal >>
           verify
       }
+
+      def cleanupAbove(ordinal: SnapshotOrdinal)(implicit hs: HasherSelector[F]): F[Unit] =
+        cleanup(ordinal, none)
+
+      def cleanupCanonicalSuffix(ordinal: SnapshotOrdinal, anchorHash: Hash)(implicit hs: HasherSelector[F]): F[Unit] =
+        cleanup(ordinal, anchorHash.some)
     }
 }

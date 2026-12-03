@@ -6,7 +6,7 @@ import cats.syntax.all._
 
 import io.constellationnetwork.node.shared.domain.node.NodeStorage
 import io.constellationnetwork.node.shared.infrastructure.consensus.ConsensusStorage
-import io.constellationnetwork.node.shared.infrastructure.consensus.engine.ConsensusCommand._
+import io.constellationnetwork.node.shared.infrastructure.consensus.engine.ConsensusCommand.{RollbackStartPolicy, _}
 import io.constellationnetwork.schema.node.NodeState
 import io.constellationnetwork.security.signature.Signed
 
@@ -23,7 +23,7 @@ import io.constellationnetwork.security.signature.Signed
   * `InitializeFromDownload` which fetches the full outcome from peers and starts participating.
   *
   * '''startFacilitatingAfterRollback(key, outcome):''' Called after node rolls back to a previous state. Enqueues `InitializeFromRollback`
-  * to resume consensus from the given outcome.
+  * to resume consensus from the given outcome, optionally deferring the first round.
   *
   * '''withdrawFromConsensus():''' Called when node wants to leave. Enqueues `WithdrawFromConsensus` which spreads withdrawal declaration
   * and cleans up state.
@@ -38,14 +38,18 @@ trait ConsensusManager[F[_], Event, Key, Artifact, Context, Status, Outcome, Kin
   def registerForConsensus(observationKey: Key): F[Unit]
   def resetForRecovery: F[Unit]
   def startFacilitatingAfterDownload(key: Key, lastArtifact: Signed[Artifact], lastContext: Context, isRecovery: Boolean = false): F[Unit]
-  def startFacilitatingAfterRollback(lastKey: Key, initialOutcome: Outcome): F[Unit]
+  def startFacilitatingAfterRollback(
+    lastKey: Key,
+    initialOutcome: Outcome,
+    startPolicy: RollbackStartPolicy = RollbackStartPolicy.Immediate
+  ): F[Unit]
   def withdrawFromConsensus: F[Unit]
 }
 
 object ConsensusManager {
 
   def make[F[_]: Async, Event, Key, Artifact, Context, Status, Outcome, Kind](
-    queue: Queue[F, ConsensusCommand],
+    queue: Queue[F, ConsensusCommand[Key, Artifact, Context, Outcome]],
     storage: ConsensusStorage[F, Event, Key, Artifact, Context, Status, Outcome, Kind],
     nodeStorage: NodeStorage[F]
   ): F[ConsensusManager[F, Event, Key, Artifact, Context, Status, Outcome, Kind]] =
@@ -71,8 +75,12 @@ object ConsensusManager {
         ): F[Unit] =
           queue.offer(InitializeFromDownload(key, lastArtifact, lastContext, isRecovery))
 
-        def startFacilitatingAfterRollback(lastKey: Key, initialOutcome: Outcome): F[Unit] =
-          queue.offer(InitializeFromRollback(lastKey, initialOutcome))
+        def startFacilitatingAfterRollback(
+          lastKey: Key,
+          initialOutcome: Outcome,
+          startPolicy: RollbackStartPolicy = RollbackStartPolicy.Immediate
+        ): F[Unit] =
+          queue.offer(InitializeFromRollback(lastKey, initialOutcome, startPolicy))
 
         def withdrawFromConsensus: F[Unit] =
           queue.offer(WithdrawFromConsensus)

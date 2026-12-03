@@ -10,10 +10,12 @@ import io.constellationnetwork.env.AppEnvironment.Dev
 import io.constellationnetwork.ext.cats.effect.ResourceIO
 import io.constellationnetwork.json.JsonSerializer
 import io.constellationnetwork.kryo.KryoSerializer
+import io.constellationnetwork.node.shared.config.FieldsAddedOrdinalsFixtures
 import io.constellationnetwork.node.shared.config.types._
 import io.constellationnetwork.node.shared.domain.swap.block.AllowSpendBlockAcceptanceManager
 import io.constellationnetwork.node.shared.domain.tokenlock.block.TokenLockBlockAcceptanceManager
 import io.constellationnetwork.node.shared.infrastructure.block.processing.BlockAcceptanceManager
+import io.constellationnetwork.node.shared.infrastructure.metrics.Metrics
 import io.constellationnetwork.node.shared.infrastructure.snapshot._
 import io.constellationnetwork.node.shared.infrastructure.snapshot.managers.currency.CurrencySnapshotAcceptanceManager
 import io.constellationnetwork.node.shared.infrastructure.snapshot.storage.{LastNGlobalSnapshotStorage, LastSnapshotStorage}
@@ -44,6 +46,8 @@ object CurrencySnapshotProcessorSuite extends SimpleIOSuite with TransactionGene
         for {
           implicit0(jhs: JsonSerializer[IO]) <- JsonSerializer.forAsync[IO].asResource
           implicit0(hasher: Hasher[IO]) = Hasher.forJson[IO]
+          implicit0(hasherSelector: HasherSelector[IO]) = HasherSelector.forSyncAlwaysCurrent(hasher)
+          implicit0(metrics: Metrics[IO]) <- Metrics.forAsync[IO](Seq.empty)
           validators = SharedValidators.make[IO](
             Dev,
             AddressesConfig(Set.empty),
@@ -77,18 +81,7 @@ object CurrencySnapshotProcessorSuite extends SimpleIOSuite with TransactionGene
 
           currencySnapshotAcceptanceManager <- CurrencySnapshotAcceptanceManager
             .make(
-              FieldsAddedOrdinals(
-                Map.empty,
-                Map.empty,
-                Map.empty,
-                Map.empty,
-                Map.empty,
-                Map.empty,
-                Map.empty,
-                Map.empty,
-                Map.empty,
-                Map.empty
-              ),
+              FieldsAddedOrdinalsFixtures.current,
               Dev,
               LastGlobalSnapshotsSyncConfig(NonNegLong(2L), PosInt(50)),
               BlockAcceptanceManager.make[IO](validators.currencyBlockValidator, Hasher.forKryo[IO]),

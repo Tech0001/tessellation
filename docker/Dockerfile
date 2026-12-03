@@ -3,7 +3,7 @@ FROM ubuntu:22.04
 RUN apt update && apt install -y openjdk-21-jre
 
 # Dev tools
-RUN apt install -y curl iproute2 iputils-ping jq
+RUN apt install -y curl iproute2 iputils-ping iptables jq
 
 RUN mkdir -p /tessellation/jars
 
@@ -18,6 +18,7 @@ COPY docker/jars/dl1.jar /tessellation/jars/dl1.jar
 COPY docker/jars/cl1.jar /tessellation/jars/cl1.jar
 
 COPY docker/entrypoint.sh /tessellation/entrypoint.sh
+COPY docker/wait-for-join-ready.sh /tessellation/wait-for-join-ready.sh
 COPY docker/internal-health-check.sh /tessellation/internal-health-check.sh
 COPY docker/health-check-inner.sh /tessellation/health-check-inner.sh
 RUN chmod +x /tessellation/entrypoint.sh

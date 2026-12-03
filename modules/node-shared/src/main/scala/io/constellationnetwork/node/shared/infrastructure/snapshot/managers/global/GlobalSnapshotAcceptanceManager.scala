@@ -30,6 +30,7 @@ import io.constellationnetwork.node.shared.domain.nodeCollateral.{
 }
 import io.constellationnetwork.node.shared.domain.priceOracle.PricingUpdateValidator.PricingUpdateValidationError
 import io.constellationnetwork.node.shared.domain.priceOracle.{PriceStateUpdater, PricingUpdateValidator}
+import io.constellationnetwork.node.shared.domain.snapshot.programs.SnapshotFailure
 import io.constellationnetwork.node.shared.domain.statechannel.StateChannelAcceptanceResult
 import io.constellationnetwork.node.shared.domain.swap.SpendActionValidator
 import io.constellationnetwork.node.shared.domain.swap.SpendActionValidator.SpendActionValidationError
@@ -130,7 +131,8 @@ trait GlobalSnapshotAcceptanceManager[F[_]] {
     lastDeprecatedTips: SortedSet[DeprecatedTip],
     calculateRewardsFn: RewardsInput => F[DelegatedRewardsResult],
     validationType: StateChannelValidationType,
-    getGlobalSnapshotByOrdinal: SnapshotOrdinal => F[Option[Hashed[GlobalIncrementalSnapshot]]]
+    getGlobalSnapshotByOrdinal: SnapshotOrdinal => F[Option[Hashed[GlobalIncrementalSnapshot]]],
+    allowSpendBlockAcceptanceMode: AllowSpendBlockAcceptanceMode
   ): F[
     (
       BlockAcceptanceResult,
@@ -146,7 +148,7 @@ trait GlobalSnapshotAcceptanceManager[F[_]] {
       Map[Address, List[SpendAction]],
       SortedMap[Id, Signed[UpdateNodeParameters]],
       SortedSet[SharedArtifact],
-      SortedMap[PeerId, Map[Address, Amount]]
+      SortedMap[PeerId, SortedMap[Address, Amount]]
     )
   ]
 }
@@ -154,6 +156,28 @@ trait GlobalSnapshotAcceptanceManager[F[_]] {
 object GlobalSnapshotAcceptanceManager {
 
   private case object InvalidMerkleTree extends NoStackTrace
+
+  private[global] def filterExpiredGlobalAllowSpends[F[_]: Async](
+    allowSpends: SortedMap[Address, SortedSet[Signed[AllowSpend]]],
+    epochProgress: EpochProgress,
+    globalSpendTransactions: List[SpendTransaction],
+    suppressSpent: Boolean
+  )(implicit hasher: Hasher[F]): F[SortedMap[Address, SortedSet[Signed[AllowSpend]]]] = {
+    val expired = allowSpends.view.mapValues(_.filter(_.lastValidEpochProgress < epochProgress)).to(SortedMap)
+
+    if (!suppressSpent) expired.pure[F]
+    else {
+      val spentRefs = globalSpendTransactions.flatMap(_.allowSpendRef).toSet
+
+      expired.toList.traverse {
+        case (address, signedAllowSpends) =>
+          signedAllowSpends.toList
+            .traverse(_.toHashed)
+            .map(_.filterNot(hashed => spentRefs.contains(hashed.hash)).map(_.signed).toSortedSet)
+            .map(address -> _)
+      }.map(_.to(SortedMap))
+    }
+  }
 
   def make[F[_]: Async: Parallel: HasherSelector: SecurityProvider: JsonSerializer](
     fieldsAddedOrdinals: FieldsAddedOrdinals,
@@ -300,6 +324,7 @@ object GlobalSnapshotAcceptanceManager {
         acceptedTransactions: SortedSet[Signed[Transaction]],
         delegatedStakeAcceptanceResult: UpdateDelegatedStakeAcceptanceResult,
         unexpiredStakes: PartitionedRecords[SortedSet[DelegatedStakeRecord], SortedSet[PendingDelegatedStakeWithdrawal]],
+        withdrawalSettlement: Option[DelegatedStakeWithdrawalSettlement],
         calculateRewardsFn: RewardsInput => F[DelegatedRewardsResult]
       ): F[DelegatedRewardsResult] = {
         val unexpiredCreateDelegatedStakes = unexpiredStakes.existing
@@ -315,7 +340,8 @@ object GlobalSnapshotAcceptanceManager {
               PartitionedStakeUpdates(
                 unexpiredCreateDelegatedStakes,
                 unexpiredWithdrawalsDelegatedStaking,
-                expiredWithdrawalsDelegatedStaking
+                expiredWithdrawalsDelegatedStaking,
+                withdrawalSettlement
               ),
               epochProgress
             )
@@ -335,13 +361,15 @@ object GlobalSnapshotAcceptanceManager {
         lastActiveAllowSpends: SortedMap[Option[Address], SortedMap[Address, SortedSet[Signed[AllowSpend]]]],
         currencyBalances: Map[Option[Address], SortedMap[Address, Balance]],
         globalBalances: Map[Option[Address], SortedMap[Address, Balance]],
-        lastSnapshotContext: GlobalSnapshotInfo
+        lastSnapshotContext: GlobalSnapshotInfo,
+        enforceAggregateBalance: Boolean
       ): F[ArtifactValidationResult] =
         for {
           (acceptedSpend, rejectedSpend) <- spendActionValidator.validateReturningAcceptedAndRejected(
             spendActions,
             lastActiveAllowSpends,
-            currencyBalances ++ globalBalances
+            currencyBalances ++ globalBalances,
+            enforceAggregateBalance
           )
           (acceptedPricing, rejectedPricing) <- pricingUpdateValidator.validateReturningAcceptedAndRejected(
             pricingUpdates,
@@ -362,7 +390,8 @@ object GlobalSnapshotAcceptanceManager {
         allowSpendBlocksForAcceptance: List[Signed[AllowSpendBlock]],
         tokenLockBlocksForAcceptance: List[Signed[TokenLockBlock]],
         lastSnapshotContext: GlobalSnapshotInfo,
-        fixingAllowSpendAndTokenLockValidation: SnapshotOrdinal
+        fixingAllowSpendAndTokenLockValidation: SnapshotOrdinal,
+        allowSpendBlockAcceptanceMode: AllowSpendBlockAcceptanceMode
       )(implicit hasher: Hasher[F]): F[(AllowSpendBlockAcceptanceResult, TokenLockBlockAcceptanceResult)] =
         for {
           allowSpend <- blockAcceptanceCoordinatorManager.acceptAllowSpendBlocks(
@@ -370,7 +399,8 @@ object GlobalSnapshotAcceptanceManager {
             lastSnapshotContext,
             ordinal,
             fixingAllowSpendAndTokenLockValidation,
-            epochProgress
+            epochProgress,
+            allowSpendBlockAcceptanceMode.creditDestination
           )
           tokenLock <- blockAcceptanceCoordinatorManager.acceptTokenLockBlocks(
             tokenLockBlocksForAcceptance,
@@ -556,7 +586,9 @@ object GlobalSnapshotAcceptanceManager {
         updatedCreateNodeCollateralsCleaned: SortedMap[Address, SortedSet[NodeCollateralRecord]],
         updatedWithdrawNodeCollateralsCleaned: SortedMap[Address, SortedSet[PendingNodeCollateralWithdrawal]],
         updatedPriceState: SortedMap[TokenPair, PriceRecord],
-        updatedAcceptedMetagraphSyncData: SortedMap[Address, MetagraphSyncDataInfo]
+        updatedAcceptedMetagraphSyncData: SortedMap[Address, MetagraphSyncDataInfo],
+        preventAllowSpendResurrection: Boolean,
+        updatedRetiredAllowSpendRefs: SortedMap[Option[Address], SortedMap[Address, SortedMap[Hash, EpochProgress]]]
       ): GlobalSnapshotInfo =
         GlobalSnapshotInfo(
           updatedLastStateChannelSnapshotHashes,
@@ -577,7 +609,8 @@ object GlobalSnapshotAcceptanceManager {
           if (ordinal < tessellation3MigrationStartingOrdinal) none else updatedCreateNodeCollateralsCleaned.some,
           if (ordinal < tessellation3MigrationStartingOrdinal) none else updatedWithdrawNodeCollateralsCleaned.some,
           if (ordinal < tessellation301MigrationStartingOrdinal) none else updatedPriceState.some,
-          if (ordinal < metagraphSyncDataStartingOrdinal) none else updatedAcceptedMetagraphSyncData.some
+          if (ordinal < metagraphSyncDataStartingOrdinal) none else updatedAcceptedMetagraphSyncData.some,
+          if (!preventAllowSpendResurrection) none else updatedRetiredAllowSpendRefs.some
         )
 
       def accept(
@@ -597,7 +630,8 @@ object GlobalSnapshotAcceptanceManager {
         lastDeprecatedTips: SortedSet[DeprecatedTip],
         calculateRewardsFn: RewardsInput => F[DelegatedRewardsResult],
         validationType: StateChannelValidationType,
-        getGlobalSnapshotByOrdinal: SnapshotOrdinal => F[Option[Hashed[GlobalIncrementalSnapshot]]]
+        getGlobalSnapshotByOrdinal: SnapshotOrdinal => F[Option[Hashed[GlobalIncrementalSnapshot]]],
+        allowSpendBlockAcceptanceMode: AllowSpendBlockAcceptanceMode
       ): F[
         (
           BlockAcceptanceResult,
@@ -613,26 +647,43 @@ object GlobalSnapshotAcceptanceManager {
           Map[Address, List[SpendAction]],
           SortedMap[Id, Signed[UpdateNodeParameters]],
           SortedSet[SharedArtifact],
-          SortedMap[PeerId, Map[Address, Amount]]
+          SortedMap[PeerId, SortedMap[Address, Amount]]
         )
       ] = {
         implicit val hasher: Hasher[F] = HasherSelector[F].getForOrdinal(ordinal)
 
-        val tessellation3MigrationStartingOrdinal = fieldsAddedOrdinals.tessellation3Migration
-          .getOrElse(environment, SnapshotOrdinal.MinValue)
+        val tessellation3MigrationStartingOrdinal =
+          fieldsAddedOrdinals.tessellation3MigrationFor(environment)
 
-        val tessellation301MigrationStartingOrdinal = fieldsAddedOrdinals.tessellation301Migration
-          .getOrElse(environment, SnapshotOrdinal.MinValue)
+        val tessellation301MigrationStartingOrdinal =
+          fieldsAddedOrdinals.tessellation301MigrationFor(environment)
 
-        val metagraphSyncDataStartingOrdinal = fieldsAddedOrdinals.metagraphSyncData
-          .getOrElse(environment, SnapshotOrdinal.MinValue)
+        val metagraphSyncDataStartingOrdinal =
+          fieldsAddedOrdinals.metagraphSyncDataFor(environment)
 
-        val fixingAllowSpendAndTokenLockValidation = fieldsAddedOrdinals.fixingAllowSpendAndTokenLockValidation
-          .getOrElse(environment, SnapshotOrdinal.MinValue)
+        val preventingAllowSpendResurrectionOrdinal =
+          fieldsAddedOrdinals.preventingAllowSpendResurrectionFor(environment)
+
+        // Below the activation ordinal the retired-reference ledger is neither read nor written, so signed history
+        // replays byte-identically: the new GlobalSnapshotInfo field stays None and JsonSerializer drops nulls.
+        val preventAllowSpendResurrection = ordinal > preventingAllowSpendResurrectionOrdinal
+
+        val fixingGlobalAllowSpendExpirationOrdinal =
+          fieldsAddedOrdinals.fixingGlobalAllowSpendExpirationFor(environment)
+        val suppressSpentExpiredAllowSpends = ordinal >= fixingGlobalAllowSpendExpirationOrdinal
+
+        // Validation balances are taken before allow-spend, token-lock and spend settlement, which can only credit a metagraph's own
+        // address, so a running total against them never accepts a direct leg that its later application cannot debit. The converse does
+        // not hold: same-snapshot credits to the metagraph are not counted, so a direct leg that relied on one is now rejected.
+        val enforceAggregateBalance =
+          ordinal >= fieldsAddedOrdinals.fixingSpendActionAggregateBalanceFor(environment)
+
+        val fixingAllowSpendAndTokenLockValidation =
+          fieldsAddedOrdinals.fixingAllowSpendAndTokenLockValidationFor(environment)
 
         loggerBundle.app.withOrdinal(ordinal) {
           for {
-            _ <- loggerBundle.app.info(
+            _ <- loggerBundle.app.debug(
               s"[ACCEPTANCE] ordinal=$ordinal epoch=${epochProgress.show} ENTER " +
                 s"blocks=${blocksForAcceptance.size} allowSpend=${allowSpendBlocksForAcceptance.size} " +
                 s"tokenLock=${tokenLockBlocksForAcceptance.size} sc=${scEvents.size} unp=${unpEvents.size} " +
@@ -650,7 +701,8 @@ object GlobalSnapshotAcceptanceManager {
                 allowSpendBlocksForAcceptance,
                 tokenLockBlocksForAcceptance,
                 lastSnapshotContext,
-                fixingAllowSpendAndTokenLockValidation
+                fixingAllowSpendAndTokenLockValidation,
+                allowSpendBlockAcceptanceMode
               )
 
             acceptedGlobalAllowSpends = allowSpendBlockAcceptanceResult.accepted.flatMap(_.value.transactions.toList)
@@ -733,6 +785,46 @@ object GlobalSnapshotAcceptanceManager {
               case (address, nel) => nel.last.toHashed.map(address -> _.hash)
             }.map(_.toSortedMap)
 
+            globalActiveTokenLocks = lastSnapshotContext.activeTokenLocks.getOrElse(
+              SortedMap.empty[Address, SortedSet[Signed[TokenLock]]]
+            )
+
+            allTokenLocks: List[Signed[TokenLock]] = globalActiveTokenLocks.values.toList.flatten
+            globalActiveTokenLocksByRef <-
+              if (allTokenLocks.isEmpty) {
+                Async[F].pure(Map.empty[Hash, Signed[TokenLock]])
+              } else {
+                Stream
+                  .emits(allTokenLocks)
+                  .covary[F]
+                  .chunkN(100)
+                  .parEvalMap(10) { chunk =>
+                    Async[F].cede *> chunk.toList.traverse { tokenLock =>
+                      tokenLock.toHashed.map(hashed => hashed.hash -> tokenLock)
+                    } <* Async[F].cede
+                  }
+                  .compile
+                  .toList
+                  .flatMap(results => Async[F].cede.as(results.flatten.toMap))
+              }
+
+            withdrawalSettlement <- Async[F].fromEither(
+              DelegatedStakeWithdrawalSettlement.prepare(
+                initialData.existingStakes.expired,
+                initialData.existingStakes.unexpired,
+                globalActiveTokenLocksByRef,
+                ordinal,
+                fieldsAddedOrdinals.fixingDelegatedStakeDoubleWithdrawalFor(environment)
+              )
+            )
+            _ <- withdrawalSettlement.traverse_ { settlement =>
+              loggerBundle.app
+                .warn(
+                  s"[DELEG_STAKE_WITHDRAWAL_DEDUP] ordinal=${ordinal.show} dropped=${settlement.duplicateCount} retained=${settlement.withdrawalsByRef.size}"
+                )
+                .whenA(settlement.duplicateCount > 0)
+            }
+
             DelegatedRewardsResult(
               delegatorRewardsMap,
               updatedCreateDelegatedStakes,
@@ -748,6 +840,7 @@ object GlobalSnapshotAcceptanceManager {
               acceptedTransactions,
               initialData.delegatedResult,
               initialData.existingStakes,
+              withdrawalSettlement,
               calculateRewardsFn
             )
 
@@ -758,9 +851,19 @@ object GlobalSnapshotAcceptanceManager {
                 s"updatedDelegStakes=${updatedCreateDelegatedStakes.size} updatedDelegWithdrawals=${updatedWithdrawDelegatedStakes.size}"
             )
 
-            (updatedBalancesByRewards, acceptedRewardTxs, rewardBalancesDelta) = rewardAcceptanceManager.acceptRewardTxs(
-              updatedGlobalBalances ++ currencyAcceptanceBalanceUpdate,
-              withdrawalRewardTxs ++ nodeOperatorRewards ++ reservedAddressRewards
+            (updatedBalancesByRewards, acceptedRewardTxs, rewardBalancesDelta) <- Async[F].fromEither(
+              if (withdrawalSettlement.isDefined)
+                RewardAcceptanceManager.acceptRewardTxsChecked(
+                  updatedGlobalBalances ++ currencyAcceptanceBalanceUpdate,
+                  withdrawalRewardTxs ++ nodeOperatorRewards ++ reservedAddressRewards
+                )
+              else
+                Right(
+                  rewardAcceptanceManager.acceptRewardTxs(
+                    updatedGlobalBalances ++ currencyAcceptanceBalanceUpdate,
+                    withdrawalRewardTxs ++ nodeOperatorRewards ++ reservedAddressRewards
+                  )
+                )
             )
 
             globalBalances = SortedMap(none[Address] -> updatedBalancesByRewards)
@@ -797,7 +900,8 @@ object GlobalSnapshotAcceptanceManager {
               lastActiveAllowSpends,
               currencyBalances,
               globalBalances,
-              lastSnapshotContext
+              lastSnapshotContext,
+              enforceAggregateBalance
             )
             acceptedSpendActionsMessage = s"[CONSENSUS:PROPOSAL] [ORDINAL=$ordinal] Accepted spend actions: ${acceptedSpendActions.show}"
             rejectedSpendActionMessage = s"[CONSENSUS:PROPOSAL] [ORDINAL=$ordinal] Rejected spend actions: ${rejectedSpendActions.show}"
@@ -832,32 +936,15 @@ object GlobalSnapshotAcceptanceManager {
             allAcceptedSpendTxns = acceptedSpendActions.toSortedMap.values.flatten
               .flatMap(spendAction => spendAction.spendTransactions.toList)
               .toList
+            globalSpendTransactions = allAcceptedSpendTxns.filter(_.currencyId.isEmpty)
 
             globalActiveAllowSpends = lastSnapshotContext.activeAllowSpends.getOrElse(
               SortedMap.empty[Option[Address], SortedMap[Address, SortedSet[Signed[AllowSpend]]]]
             )
-            globalActiveTokenLocks = lastSnapshotContext.activeTokenLocks.getOrElse(
-              SortedMap.empty[Address, SortedSet[Signed[TokenLock]]]
+            lastActiveGlobalAllowSpends = globalActiveAllowSpends.getOrElse(
+              None,
+              SortedMap.empty[Address, SortedSet[Signed[AllowSpend]]]
             )
-
-            allTokenLocks: List[Signed[TokenLock]] = globalActiveTokenLocks.values.toList.flatten
-            globalActiveTokenLocksByRef <-
-              if (allTokenLocks.isEmpty) {
-                Async[F].pure(Map.empty[Hash, Signed[TokenLock]])
-              } else {
-                Stream
-                  .emits(allTokenLocks)
-                  .covary[F]
-                  .chunkN(100)
-                  .parEvalMap(10) { chunk =>
-                    Async[F].cede *> chunk.toList.traverse { tokenLock =>
-                      tokenLock.toHashed.map(hashed => hashed.hash -> tokenLock)
-                    } <* Async[F].cede
-                  }
-                  .compile
-                  .toList
-                  .flatMap(results => Async[F].cede.as(results.flatten.toMap))
-              }
 
             globalLastAllowSpendRefs = lastSnapshotContext.lastAllowSpendRefs.getOrElse(
               SortedMap.empty[Address, AllowSpendReference]
@@ -866,18 +953,38 @@ object GlobalSnapshotAcceptanceManager {
               SortedMap.empty[Address, TokenLockReference]
             )
 
-            AllowSpendAcceptanceResult(updatedAllowSpends, allowSpendsDeltas, removedAllowSpendKeys) <- allowSpendStateManager
+            globalRetiredAllowSpendRefs = lastSnapshotContext.retiredAllowSpendRefs.getOrElse(
+              SortedMap.empty[Option[Address], SortedMap[Address, SortedMap[Hash, EpochProgress]]]
+            )
+
+            AllowSpendAcceptanceResult(
+              updatedAllowSpends,
+              allowSpendsDeltas,
+              removedAllowSpendKeys,
+              updatedRetiredAllowSpendRefs,
+              retiredAllowSpendRefsDeltas,
+              removedRetiredAllowSpendRefKeys
+            ) <- allowSpendStateManager
               .acceptAllowSpends(
                 epochProgress,
                 activeAllowSpendsFromCurrencySnapshots,
                 globalAllowSpends,
                 globalActiveAllowSpends,
-                allAcceptedSpendTxns
+                allAcceptedSpendTxns,
+                globalRetiredAllowSpendRefs,
+                preventAllowSpendResurrection
               )
 
             updatedAllowSpendRefs = allowSpendStateManager.acceptAllowSpendRefs(
               globalLastAllowSpendRefs,
               allowSpendBlockAcceptanceResult.contextUpdate.lastTxRefs
+            )
+
+            refundableExpiredGlobalAllowSpends <- filterExpiredGlobalAllowSpends(
+              lastActiveGlobalAllowSpends,
+              epochProgress,
+              globalSpendTransactions,
+              suppressSpentExpiredAllowSpends
             )
 
             (updatedBalancesByAllowSpends, updatedBalancesByAllowSpendsDeltas) <- Async[F].fromEither(
@@ -886,9 +993,9 @@ object GlobalSnapshotAcceptanceManager {
                   epochProgress,
                   updatedBalancesByRewards,
                   globalAllowSpends,
-                  globalActiveAllowSpends
+                  refundableExpiredGlobalAllowSpends
                 )
-                .leftMap(ex => new RuntimeException(s"Balance arithmetic error updating balances by allow spends: $ex"))
+                .leftMap(ex => SnapshotFailure.BalanceArithmeticError.AllowSpends(ex.toString))
             )
 
             unexpiredNodeCollateralsRaw = nodeCollateralStateManager.acceptNodeCollaterals(
@@ -913,9 +1020,12 @@ object GlobalSnapshotAcceptanceManager {
               .generateTokenUnlocks(
                 initialData.existingStakes.expired,
                 acceptedGlobalTokenLocks,
-                globalActiveTokenLocksByRef
+                globalActiveTokenLocksByRef,
+                withdrawalSettlement.fold[TokenLockStateManager.UnlockMode](TokenLockStateManager.UnlockMode.Legacy)(
+                  TokenLockStateManager.UnlockMode.Unique(epochProgress, _)
+                )
               )
-              .leftMap(error => new RuntimeException(s"Error generating token unlocks: $error"))
+              .leftMap(error => SnapshotFailure.TokenUnlockGenerationFailed(error.toString))
               .liftTo[F]
 
             TokenLockAcceptanceResult(updatedGlobalTokenLocks, tokenLocksDeltas, removedTokenLockKeys) <- tokenLockStateManager
@@ -937,18 +1047,17 @@ object GlobalSnapshotAcceptanceManager {
                 lastSnapshotContext.tokenLockBalances
               )
 
-            (updatedBalancesByTokenLocks, updatedBalancesByTokenLocksDeltas) = tokenLockStateManager.updateGlobalBalancesByTokenLocks(
-              epochProgress,
-              updatedBalancesByAllowSpends,
-              globalTokenLocks,
-              globalActiveTokenLocks,
-              generatedTokenUnlocks
-            ) match {
-              case Right(balances) => balances
-              case Left(error)     => throw new RuntimeException(s"Balance arithmetic error updating balances by token locks: $error")
-            }
-
-            lastActiveGlobalAllowSpends = globalActiveAllowSpends.getOrElse(None, SortedMap.empty[Address, SortedSet[Signed[AllowSpend]]])
+            (updatedBalancesByTokenLocks, updatedBalancesByTokenLocksDeltas) <- Async[F].fromEither(
+              tokenLockStateManager
+                .updateGlobalBalancesByTokenLocks(
+                  epochProgress,
+                  updatedBalancesByAllowSpends,
+                  globalTokenLocks,
+                  globalActiveTokenLocks,
+                  generatedTokenUnlocks
+                )
+                .leftMap(error => SnapshotFailure.BalanceArithmeticError.TokenLocks(error.toString))
+            )
 
             combined = (globalAllowSpends |+| lastActiveGlobalAllowSpends).toList
             allGlobalAllowSpends <-
@@ -990,22 +1099,16 @@ object GlobalSnapshotAcceptanceManager {
                   }
               }
 
-            globalSpendTransactions = acceptedSpendActions.toSortedMap.flatMap {
-              case (_, spendActions) =>
-                spendActions
-                  .flatMap(_.spendTransactions.toList)
-                  .filter(_.currencyId.isEmpty)
-            }.toList
-
-            (updatedBalancesBySpendTransactions, updatedBalancesBySpendTransactionsDeltas) = spendTransactionBalanceManager
-              .updateGlobalBalancesBySpendTransactions(
-                updatedBalancesByTokenLocks,
-                allGlobalAllowSpends,
-                globalSpendTransactions
-              ) match {
-              case Right(balances) => balances
-              case Left(error) => throw new RuntimeException(s"Balance arithmetic error updating balances by spend transactions: $error")
-            }
+            (updatedBalancesBySpendTransactions, updatedBalancesBySpendTransactionsDeltas) <- Async[F].fromEither(
+              spendTransactionBalanceManager
+                .updateGlobalBalancesBySpendTransactions(
+                  updatedBalancesByTokenLocks,
+                  allGlobalAllowSpends,
+                  globalSpendTransactions,
+                  preventAllowSpendResurrection
+                )
+                .leftMap(error => SnapshotFailure.BalanceArithmeticError.SpendTransactions(error.toString))
+            )
 
             MerkleTreeResult(_, updatedLastCurrencySnapshotProofs) <- buildMerkleTreeAndProofs(
               ordinal,
@@ -1079,8 +1182,24 @@ object GlobalSnapshotAcceptanceManager {
               updatedCreateNodeCollateralsCleaned,
               updatedWithdrawNodeCollateralsCleaned,
               updatedPriceState,
-              updatedAcceptedMetagraphSyncData
+              updatedAcceptedMetagraphSyncData,
+              preventAllowSpendResurrection,
+              updatedRetiredAllowSpendRefs
             )
+
+            // CONSENSUS-CRITICAL ordinal-gated dust sweep (state deflation).
+            // Applied to the fully-built GSI BEFORE the MPT sync and proof so that the returned GSI, the MPT-sync input,
+            // and buildProof all derive from the SAME swept state (sweptGsi == gsi2). Off the sweep ordinal this is a no-op
+            // (didSweep = false) and gsi2 is the same value as gsi, so the normal incremental MPT path is unchanged.
+            (sweptGsi, didSweep) =
+              GlobalSnapshotDustSweep.applyDustSweep(gsi, fieldsAddedOrdinals.dustSweepFor(environment, ordinal))
+
+            _ <- loggerBundle.app
+              .info(
+                s"[ACCEPTANCE] ordinal=$ordinal DUST_SWEEP removed=${gsi.balances.size - sweptGsi.balances.size} " +
+                  s"balancesBefore=${gsi.balances.size} balancesAfter=${sweptGsi.balances.size}"
+              )
+              .whenA(didSweep)
 
             balanceChanges: SortedMap[Address, Balance] =
               initialData.blockResult.contextUpdate.balances.toSortedMap ++
@@ -1114,7 +1233,9 @@ object GlobalSnapshotAcceptanceManager {
               activeNodeCollaterals = updatedCreateNodeCollateralsCleaned,
               nodeCollateralWithdrawals = updatedWithdrawNodeCollateralsCleaned,
               metagraphSyncData = metagraphSyncDataDeltas,
+              retiredAllowSpendRefs = retiredAllowSpendRefsDeltas,
               removedAllowSpendKeys = removedAllowSpendKeys,
+              removedRetiredAllowSpendRefKeys = removedRetiredAllowSpendRefKeys,
               removedTokenLockKeys = removedTokenLockKeys,
               removedTokenLockBalanceKeys = removedTokenLockBalanceKeys,
               removedDelegatedStakeKeys = removedDelegatedStakeKeys,
@@ -1137,8 +1258,39 @@ object GlobalSnapshotAcceptanceManager {
                 s"nc=${removedNodeCollateralKeys.size},ncw=${removedNodeCollateralWithdrawalKeys.size})"
             )
 
-            _ <- mptStore.syncFromStateChanges(stateChangesAccumulator, ordinal)
-            stateProof <- builder.buildProof(gsi, ordinal)
+            // At the sweep ordinal, rebuild the MPT in one shot from the swept state (sub-second on the pruned ~hundreds of entries)
+            // rather than streaming hundreds of thousands of incremental deletions. syncFull yields the identical canonical root the
+            // incremental path would produce for the same entry set (the MPT root is a pure function of the entry set), so consensus
+            // still agrees, and the producer resumes correct incremental syncs from the pruned base afterward.
+            _ <-
+              if (didSweep) sweptGsi.allStateEntries[F].flatMap(mptStore.syncFull[Json](_, ordinal))
+              else mptStore.syncFromStateChanges(stateChangesAccumulator, ordinal)
+            stateProof <- builder.buildProof(sweptGsi, ordinal)
+
+            // DIAGNOSTIC (opt-in via CL_MPT_VERIFY_INCREMENTAL=true; log-only, off by default; lazy so it costs
+            // nothing when off). On the incremental path, independently rebuild the full MPT root from the swept
+            // GSI (a standalone trie -- does NOT touch the shared store) and compare to the incremental store root
+            // that buildProof just produced. A mismatch means syncFromStateChanges drifted from the canonical
+            // entry set: the live, in-memory analogue of the historical "MptStore carries wrong state incrementally"
+            // divergence. Catches drift at its source, the same ordinal it is introduced, before it propagates.
+            _ <- GlobalSnapshotInfo
+              .mptStateProof[F](sweptGsi, ordinal)
+              .map(_.mptRoot)
+              .flatMap { fullRebuildRoot =>
+                loggerBundle.app
+                  .error(
+                    s"[MPT.VERIFY] ordinal=$ordinal INCREMENTAL DRIFT detected: " +
+                      s"incrementalRoot=${stateProof.mptRoot.map(_.show.take(12)).getOrElse("none")} != " +
+                      s"fullRebuildRoot=${fullRebuildRoot.map(_.show.take(12)).getOrElse("none")}"
+                  )
+                  .whenA(stateProof.mptRoot =!= fullRebuildRoot)
+              }
+              // Diagnostic must never affect acceptance: swallow any rebuild/serialization failure so a node with
+              // the flag set cannot fail or diverge from nodes without it. Log-only by contract.
+              .handleErrorWith(e =>
+                loggerBundle.app.warn(s"[MPT.VERIFY] ordinal=$ordinal diagnostic rebuild failed (ignored): ${e.getMessage}")
+              )
+              .whenA(!didSweep && sys.env.get("CL_MPT_VERIFY_INCREMENTAL").exists(_.equalsIgnoreCase("true")))
 
             _ <- loggerBundle.app.info(
               s"[ACCEPTANCE] ordinal=$ordinal EXIT stateProof: " +
@@ -1150,14 +1302,11 @@ object GlobalSnapshotAcceptanceManager {
                 s"delegWithdrawals=${stateProof.delegatedStakesWithdrawals.map(_.show.take(12)).getOrElse("none")} " +
                 s"nodeCollaterals=${stateProof.activeNodeCollaterals.map(_.show.take(12)).getOrElse("none")} " +
                 s"collateralWithdrawals=${stateProof.nodeCollateralWithdrawals.map(_.show.take(12)).getOrElse("none")} " +
-                s"gsi.balances=${gsi.balances.size} gsi.currSnapshots=${gsi.lastCurrencySnapshots.size}"
+                s"gsi.balances=${sweptGsi.balances.size} gsi.currSnapshots=${sweptGsi.lastCurrencySnapshots.size}"
             )
 
             (expiredAllowSpends, expiredTokenLocks) = (
-              allowSpendStateManager.filterExpiredAllowSpends(
-                lastActiveGlobalAllowSpends,
-                epochProgress
-              ),
+              refundableExpiredGlobalAllowSpends,
               tokenLockStateManager.filterExpiredTokenLocks(globalActiveTokenLocks, epochProgress)
             )
 
@@ -1188,7 +1337,7 @@ object GlobalSnapshotAcceptanceManager {
               scSnapshots,
               returnedSCEvents,
               acceptedRewardTxs,
-              gsi,
+              sweptGsi,
               stateProof,
               acceptedSpendActions,
               updatedUpdateNodeParameters.view.mapValues(_._1).toSortedMap,

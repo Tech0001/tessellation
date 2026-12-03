@@ -3,69 +3,52 @@ package io.constellationnetwork.currency.l0.snapshot
 import java.security.KeyPair
 
 import cats.Applicative
-import cats.data.{NonEmptySet, StateT}
+import cats.data.{NonEmptySet, OptionT, StateT}
 import cats.effect.Async
 import cats.syntax.all._
 
-import scala.collection.immutable.SortedMap
+import scala.collection.immutable.{SortedMap, SortedSet}
 import scala.concurrent.duration.FiniteDuration
 
 import io.constellationnetwork.currency.dataApplication.BaseDataApplicationL0Service
 import io.constellationnetwork.currency.l0.snapshot.schema._
 import io.constellationnetwork.currency.l0.snapshot.services.StateChannelSnapshotService
+import io.constellationnetwork.currency.l0.snapshot.storage.CurrencyFeeContextReceiptStorage
+import io.constellationnetwork.currency.l0.snapshot.storage.CurrencyFeeContextReceiptStorage.{
+  CurrencyFeeContextKey,
+  CurrencyFeeContextReceipt,
+  MissingCurrencyFeeContextReceipt
+}
+import io.constellationnetwork.currency.l0.snapshot.synchronous.ConsensusStateUpdater._
+import io.constellationnetwork.currency.l0.snapshot.synchronous._
+import io.constellationnetwork.currency.l0.snapshot.synchronous.declaration._
+import io.constellationnetwork.currency.l0.snapshot.synchronous.message._
 import io.constellationnetwork.currency.schema.CurrencyStateKey
 import io.constellationnetwork.currency.schema.currency.CurrencySnapshotContext
+import io.constellationnetwork.domain.seedlist.SeedlistEntry
 import io.constellationnetwork.ext.collection.FoldableOps.pickMajority
 import io.constellationnetwork.ext.crypto._
 import io.constellationnetwork.node.shared.config.types.ConsensusConfig
-import io.constellationnetwork.node.shared.domain.cluster.storage.ClusterStorage
-import io.constellationnetwork.node.shared.domain.consensus.ConsensusFunctions.InvalidArtifact
 import io.constellationnetwork.node.shared.domain.gossip.Gossip
 import io.constellationnetwork.node.shared.domain.node.NodeStorage
-import io.constellationnetwork.node.shared.infrastructure.consensus.ConsensusLog.{Category, Event}
-import io.constellationnetwork.node.shared.infrastructure.consensus._
-import io.constellationnetwork.node.shared.infrastructure.consensus.declaration._
-import io.constellationnetwork.node.shared.infrastructure.consensus.message._
-import io.constellationnetwork.node.shared.infrastructure.consensus.state.ConsensusStateUpdater._
-import io.constellationnetwork.node.shared.infrastructure.consensus.state._
 import io.constellationnetwork.node.shared.infrastructure.consensus.trigger.{ConsensusTrigger, EventTrigger, TimeTrigger}
-import io.constellationnetwork.node.shared.infrastructure.gossip.event.{EventGossipClient, IWantRequest}
 import io.constellationnetwork.node.shared.infrastructure.mempool.EventMempool
 import io.constellationnetwork.node.shared.infrastructure.metrics.Metrics
 import io.constellationnetwork.node.shared.infrastructure.node.RestartService
-import io.constellationnetwork.node.shared.infrastructure.snapshot.SnapshotConsensusFunctions.gossipForkInfo
-import io.constellationnetwork.node.shared.infrastructure.snapshot.{
-  CurrencyArtifactMismatch,
-  SnapshotDifferentThanExpected,
-  SomeBlocksWereNotAccepted
-}
 import io.constellationnetwork.node.shared.snapshot.currency._
 import io.constellationnetwork.schema.currencyMessage.fetchStakingAddress
-import io.constellationnetwork.schema.peer.{Peer, PeerId}
+import io.constellationnetwork.schema.node.NodeState
+import io.constellationnetwork.schema.peer.PeerId
 import io.constellationnetwork.schema.{GlobalIncrementalSnapshot, SnapshotOrdinal}
-import io.constellationnetwork.security._
 import io.constellationnetwork.security.hash.Hash
 import io.constellationnetwork.security.signature.Signed
 import io.constellationnetwork.security.signature.signature._
-import io.constellationnetwork.statechannel.StateChannelSnapshotBinary
+import io.constellationnetwork.security.{Hashed, HasherSelector, SecurityProvider}
 import io.constellationnetwork.syntax.sortedCollection.sortedSetSyntax
 
 import eu.timepit.refined.auto._
-import io.circe.{Decoder, Encoder}
-import org.typelevel.log4cats.SelfAwareStructuredLogger
 import org.typelevel.log4cats.slf4j.Slf4jLogger
 
-/** Advances Currency L0 (Metagraph) consensus through status phases and extracts final outcomes.
-  *
-  * Status Flow (note: has extra BinarySignatures phase compared to Global L0):
-  * {{{
-  *   CollectingFacilities → CollectingProposals → CollectingSignatures
-  *     → CollectingBinarySignatures → Finished
-  * }}}
-  *
-  * @see
-  *   ConsensusStateAdvancer for the generic interface
-  */
 abstract class CurrencySnapshotConsensusStateAdvancer[F[_]]
     extends ConsensusStateAdvancer[
       F,
@@ -75,12 +58,90 @@ abstract class CurrencySnapshotConsensusStateAdvancer[F[_]]
       CurrencySnapshotStatus,
       CurrencyConsensusOutcome,
       CurrencyConsensusKind
-    ]
+    ] {}
 
 object CurrencySnapshotConsensusStateAdvancer {
 
+  private val hashOrdering: Ordering[Hash] = cats.Order[Hash].toOrdering
+
+  private[snapshot] final case class CandidateSelection(candidates: Candidates, cursor: Option[PeerId])
+
+  /** Verify the selected proposal's durable fee authority before returning a state transition. Receipt cleanup remains in the retained
+    * effect, but a permanently missing receipt cannot commit CollectingSignatures and become an endlessly retried retained effect.
+    */
+  private[snapshot] def requireFeeContextReceipt[F[_]: cats.MonadThrow](
+    key: CurrencyFeeContextKey,
+    get: CurrencyFeeContextKey => F[Option[CurrencyFeeContextReceipt]]
+  ): F[Unit] =
+    get(key).flatMap(_.liftTo[F](MissingCurrencyFeeContextReceipt(key))).void
+
+  private[snapshot] def boundedFacilityEventHashes(hashes: Iterable[Hash]): SortedSet[Hash] =
+    SortedSet.from(hashes)(hashOrdering).take(EventMempool.DefaultSnapshotLimit)
+
+  /** Events not accepted against this parent remain eligible for a later round. `rejected` means rejected by this derivation, not
+    * permanently invalid: Currency/GL0 state can advance and make the same token-lock or spend event valid on the next parent.
+    */
+  private[snapshot] def retainedAfterProposal(
+    awaiting: Set[CurrencySnapshotEvent],
+    rejected: Set[CurrencySnapshotEvent]
+  ): Set[CurrencySnapshotEvent] = awaiting ++ rejected
+
+  /** Newly admitted validators begin their first generation without a local timer and therefore advertise `None`. If every retained
+    * Facility is `None` (for example after ACK-removing the bootstrap lead), use the repository's pinned empty-majority default. This is
+    * derived only after the complete retained Facility set exists.
+    */
+  private[snapshot] def selectFacilityTrigger(
+    triggers: Iterable[Option[ConsensusTrigger]]
+  ): ConsensusTrigger =
+    pickMajority(triggers.flatten.toList).getOrElse(EventTrigger)
+
+  /** Bounds flat-committee growth so the incumbent committee can still form the strict-majority ACK needed to remove a newly admitted peer
+    * that disappears before its first declaration. The controlled singleton bootstrap is the only exception: it admits at most two
+    * validators so the normal three-member metagraph shape can form in one completed round. The legacy flat-consensus
+    * `max-facilitator-count` remains the operator cap: it limits new admissions but never sheds an already-authorized incumbent.
+    */
+  private[snapshot] def selectCandidates(
+    facilitators: Set[PeerId],
+    registered: Set[PeerId],
+    previousCursor: Option[PeerId],
+    maxFacilitatorCount: Int
+  ): CandidateSelection = {
+    val safetyMaximum = if (facilitators.size === 1) 2 else math.max(0, facilitators.size - 1)
+    val configuredHeadroom = math.max(0, maxFacilitatorCount - facilitators.size)
+    val maximum = math.min(safetyMaximum, configuredHeadroom)
+    val ordered = registered.diff(facilitators).toList.sorted
+    val rotated = previousCursor.fold(ordered) { cursor =>
+      val (atOrBefore, after) = ordered.span(_ <= cursor)
+      after ++ atOrBefore
+    }
+    val selected = rotated.take(maximum)
+
+    CandidateSelection(Candidates(selected.toSet), selected.lastOption.orElse(previousCursor))
+  }
+
+  /** Projects the exact next-round incumbents and then bounds eligible candidates against that set.
+    *
+    * Eligibility is evaluated from the just-finalized signed artifact/context. Doing this only in the next StateCreator would let the
+    * candidate cap use a larger, stale incumbent denominator.
+    */
+  private[snapshot] def projectNextRoundMembership[F[_]: cats.Monad](
+    incumbents: List[PeerId],
+    candidates: Set[PeerId],
+    previousCursor: Option[PeerId],
+    maxFacilitatorCount: Int,
+    seedlistAllows: PeerId => Boolean
+  )(
+    parentAllows: PeerId => F[Boolean]
+  ): F[Option[(List[PeerId], Candidates, Option[PeerId])]] =
+    for {
+      eligibleIncumbents <- incumbents.distinct.sorted.filter(seedlistAllows).filterA(parentAllows)
+      eligibleCandidates <- candidates.diff(incumbents.toSet).toList.sorted.filter(seedlistAllows).filterA(parentAllows)
+      bounded = selectCandidates(eligibleIncumbents.toSet, eligibleCandidates.toSet, previousCursor, maxFacilitatorCount)
+    } yield Option.when(eligibleIncumbents.nonEmpty)((eligibleIncumbents, bounded.candidates, bounded.cursor))
+
   def make[F[_]: Async: SecurityProvider: Metrics: HasherSelector](
-    consensusConfig: ConsensusConfig,
+    config: ConsensusConfig,
+    selfId: PeerId,
     keyPair: KeyPair,
     consensusStorage: CurrencyConsensusStorage[F],
     consensusFns: CurrencySnapshotConsensusFunctions[F],
@@ -91,928 +152,439 @@ object CurrencySnapshotConsensusStateAdvancer {
     nodeStorage: NodeStorage[F],
     leavingDelay: FiniteDuration,
     getGlobalSnapshotByOrdinal: SnapshotOrdinal => F[Option[Hashed[GlobalIncrementalSnapshot]]],
-    clusterStorageInstance: ClusterStorage[F],
+    seedlist: Option[Set[SeedlistEntry]],
     eventMempool: EventMempool[F, CurrencySnapshotEvent, CurrencyStateKey],
-    eventGossipClient: EventGossipClient[F, CurrencySnapshotEvent]
-  )(
-    implicit eventEncoder: Encoder[CurrencySnapshotEvent],
-    eventDecoder: Decoder[CurrencySnapshotEvent]
+    feeContextReceiptStorage: CurrencyFeeContextReceiptStorage[F]
   ): CurrencySnapshotConsensusStateAdvancer[F] =
     new CurrencySnapshotConsensusStateAdvancer[F] {
+      val logger = Slf4jLogger.getLogger[F]
 
-      private val logger: SelfAwareStructuredLogger[F] = Slf4jLogger.getLoggerFromClass[F](getClass)
-      private val lastSnapshotHashObservationName = "last-snapshot-hash"
-      private val facilitatorsHashObservationName = "facilitators-hash"
-      private val consensusConfigHashObservationName = "consensus-config-hash"
+      val facilitatorsObservationName = "facilitators"
 
-      protected val clusterStorage: ClusterStorage[F] = clusterStorageInstance
-      protected val config: ConsensusConfig = consensusConfig
+      private def parentArtifactHash(state: CurrencySnapshotConsensusState): F[Hash] =
+        HasherSelector[F].withCurrent { implicit hasher =>
+          state.lastOutcome.finished.signedMajorityArtifact.hash
+        }
 
-      private case class Transition(newState: CurrencySnapshotConsensusState, sideEffect: F[Unit])
+      private def declarationDomain(
+        state: CurrencySnapshotConsensusState,
+        facilitatorsHash: Hash
+      ): F[AttemptDomain] =
+        parentArtifactHash(state).map(AttemptDomain(facilitatorsHash, _, state.lastOutcome.finished.binaryArtifactHash))
+
+      /** Fetch every event named by the complete Facility union. Proposal construction remains blocked if even one hash is unavailable. */
+      private def resolveFacilityEvents(
+        facilities: SortedMap[PeerId, Facility]
+      ): F[Option[(SortedSet[Hash], Map[Hash, CurrencySnapshotEvent])]] = {
+        val union = boundedFacilityEventHashes(facilities.valuesIterator.flatMap(_.eventHashes).toList)
+        for {
+          available <- eventMempool.getMultiple(union)
+          _ <- logger
+            .warn(s"Waiting for ${union.size - available.size} Facility-declared Currency events")
+            .whenA(available.size < union.size)
+        } yield Option.when(available.size === union.size)(union -> available.view.mapValues(_.signed.value).toMap)
+      }
+
+      private def removeMatchingEvents(events: Set[CurrencySnapshotEvent], reason: String): F[Unit] =
+        if (events.isEmpty) Applicative[F].unit
+        else
+          for {
+            hashes <- eventMempool.getEventHashes
+            stored <- eventMempool.getMultiple(hashes)
+            matching = stored.collect { case (hash, event) if events.contains(event.signed.value) => hash }.toSet
+            _ <- eventMempool.remove(matching).whenA(matching.nonEmpty)
+            _ <- logger
+              .info(s"Removed ${matching.size} Currency mempool events after $reason")
+              .whenA(matching.nonEmpty)
+          } yield ()
+
+      /** Reconstruct only the per-round events committed by the winning artifact. This is independent of which local proposal won, so every
+        * facilitator clears the same semantic events even when randomized proposal delivery selected another peer's otherwise valid
+        * artifact.
+        */
+      private def committedEvents(artifact: CurrencySnapshotArtifact): F[Set[CurrencySnapshotEvent]] = {
+        val blockEvents = artifact.blocks.unsorted.toList.map(_.block).map(BlockEvent(_))
+        val allowSpendEvents = artifact.allowSpendBlocks.toList.flatMap(_.toList.map(AllowSpendBlockEvent(_)))
+        val tokenLockEvents = artifact.tokenLockBlocks.toList.flatMap(_.toList.map(TokenLockBlockEvent(_)))
+        val messageEvents = artifact.messages.toList.flatMap(_.toList.map(CurrencyMessageEvent(_)))
+        val globalSnapshotSyncEvents = artifact.globalSnapshotSyncs.toList.flatMap(_.toList.map(GlobalSnapshotSyncEvent(_)))
+        val dataApplicationEvents = maybeDataApplication.flatTraverse { service =>
+          artifact.dataApplication.map(_.blocks).traverse(_.traverse(service.deserializeBlock))
+        }.map(_.map(_.flatMap(_.toOption).map(DataApplicationBlockEvent(_))).getOrElse(List.empty))
+
+        dataApplicationEvents.map { dataEvents =>
+          (blockEvents ++ allowSpendEvents ++ tokenLockEvents ++ messageEvents ++ globalSnapshotSyncEvents ++ dataEvents).toSet
+        }
+      }
+
+      private def clearCommittedEvents(artifact: CurrencySnapshotArtifact): F[Unit] =
+        committedEvents(artifact).flatMap(removeMatchingEvents(_, s"finalizing Currency ordinal=${artifact.ordinal.show}"))
 
       def getConsensusOutcome(
         state: CurrencySnapshotConsensusState
       ): Option[(Previous[CurrencySnapshotKey], CurrencyConsensusOutcome)] =
         state.status match {
-          case f: Finished =>
-            // Compute consensus-agreed peer quality and removal penalties from PROOFS ONLY.
-            // CRITICAL: We derive both "completed" and "removed" from the signed artifact's proofs
-            // (who actually signed), NOT from removedFacilitators/withdrawnFacilitators. The proofs
-            // are embedded in the consensus-agreed artifact and are identical across all nodes.
-            //
-            // removedFacilitators includes BOTH:
-            //   1. Fork-evicted peers (deterministic — based on quorum facility declarations)
-            //   2. View-change-evicted peers (NON-deterministic — based on local stall detection timing)
-            // Using removedFacilitators for penalties would cause different nodes to compute different
-            // penalty maps → different facilitator exclusions → different facilitator sets → fork.
-            //
-            // Instead, we use: nonSigners = facilitators - signers (proofs).
-            // This is fully deterministic: both facilitators and proofs are consensus-agreed.
-            val signers = f.signedMajorityArtifact.proofs.map(p => PeerId.fromId(p.id)).toSortedSet
-            val nonSigners = state.facilitators.value.filterNot(signers.contains).toSet
+          case f @ Finished(_, _, _, _, _, _, _) =>
+            val outcome = CurrencyConsensusOutcome(state.key, state.facilitators, state.removedFacilitators, state.withdrawnFacilitators, f)
 
-            // Compute removal penalties: decrement previous, add penalties for non-signers AND evicted peers.
-            // Both nonSigners (facilitators - signers) and removedFacilitators (evicted mid-round)
-            // should receive penalties. Without penalizing evicted peers, they get re-selected every
-            // round and waste stall detection time before being re-evicted.
-            // Uses SortedMap for deterministic iteration when filtering penalized peers.
-            val evictedPeers = state.removedFacilitators.value
-            val previousPenalties = state.lastOutcome.removalPenalties
-            val decrementedPenalties = previousPenalties.view.mapValues(_ - 1).filter(_._2 > 0).to(SortedMap)
-            val newPenalties = (nonSigners ++ evictedPeers).foldLeft(decrementedPenalties) { (acc, pid) =>
-              acc.updated(pid, config.removalPenaltyRounds)
-            }
-            val thisRoundQuality: SortedMap[PeerId, (Int, Int)] = SortedMap.from(
-              state.facilitators.value.map { pid =>
-                val completed = if (signers.contains(pid)) 1 else 0
-                pid -> (completed, 1)
-              }
-            )
-            // Accumulate with previous rounds, apply deterministic decay and pruning
-            val rawAccumulated: SortedMap[PeerId, (Int, Int)] = {
-              val previous = state.lastOutcome.peerQuality
-              val allPeerIds = (previous.keySet.toList ::: thisRoundQuality.keySet.toList).distinct
-              SortedMap.from(allPeerIds.map { pid =>
-                val (pc, pp) = previous.getOrElse(pid, (0, 0))
-                val (tc, tp) = thisRoundQuality.getOrElse(pid, (0, 0))
-                pid -> (pc + tc, pp + tp)
-              })
-            }
-            val needsDecay = rawAccumulated.values.exists { case (_, p) => p > consensusConfig.qualityDecayThreshold }
-            val decayed =
-              if (needsDecay) rawAccumulated.view.mapValues { case (c, p) => (c / 2, p / 2) }.to(SortedMap)
-              else rawAccumulated
-            val accumulatedQuality = decayed.filter { case (_, (c, p)) => c > 0 || p > 0 }
-
-            val outcome = CurrencyConsensusOutcome(
-              state.key,
-              state.facilitators,
-              state.removedFacilitators,
-              state.withdrawnFacilitators,
-              state.eligibleFacilitators,
-              f,
-              removalPenalties = if (config.removalPenaltyRounds > 0) newPenalties else SortedMap.empty,
-              peerQuality = accumulatedQuality
-            )
             (Previous(state.lastOutcome.key), outcome).some
-          case _ =>
-            none
+          case _ => None
         }
 
       def advanceStatus(
         resources: ConsensusResources[CurrencySnapshotArtifact, CurrencyConsensusKind]
       ): StateT[F, CurrencySnapshotConsensusState, F[Unit]] =
-        StateT { state =>
-          HasherSelector[F].withCurrent { implicit hasher =>
-            tryAdvance(state, resources).map {
-              case Some(t) => (t.newState, t.sideEffect)
-              case None    => (state, Applicative[F].unit)
-            }
-          }
-        }
-
-      private def tryAdvance(
-        state: CurrencySnapshotConsensusState,
-        resources: ConsensusResources[CurrencySnapshotArtifact, CurrencyConsensusKind]
-      )(implicit hasher: Hasher[F]): F[Option[Transition]] =
-        state.status match {
-          case s: CollectingFacilities       => advanceFromFacilities(state, s, resources)
-          case s: CollectingProposals        => advanceFromProposals(state, s, resources)
-          case s: CollectingSignatures       => advanceFromSignatures(state, s, resources)
-          case s: CollectingBinarySignatures => advanceFromBinarySignatures(state, s, resources)
-          case _: Finished                   => none[Transition].pure[F]
-        }
-
-      // =========================================================================
-      // COLLECTING FACILITIES → COLLECTING PROPOSALS
-      // =========================================================================
-
-      private def advanceFromFacilities(
-        state: CurrencySnapshotConsensusState,
-        status: CollectingFacilities,
-        resources: ConsensusResources[CurrencySnapshotArtifact, CurrencyConsensusKind]
-      ): F[Option[Transition]] =
-        for {
-          maybeFacilities <- maybeGetAllDeclarations(state, resources)(_.facility)
-          // NOTE: facilitatorsHash fork check is handled by identifyForkedPeers below (evicts minority
-          // instead of killing this node). Do NOT call checkForkByFacilitatorsHash here — after stall-based
-          // eviction, different nodes may legitimately have different facilitator sets, which would cause
-          // cascading false-positive fork detections and kill all nodes.
-          _ <- maybeFacilities.traverse_(checkForkByLastSnapshotHash(_, status.lastSnapshotHash))
-          _ <- maybeFacilities.traverse_(checkForkByConsensusConfigHash)
-
-          // Evict peers with minority facilitatorsHash — deterministic since all healthy nodes
-          // see the same declarations and identify the same minority.
-          cleanFacilities = maybeFacilities.map { facilities =>
-            val forkedPeers = ConsensusStateUpdater.identifyForkedPeers(
-              status.facilitatorsHash,
-              facilities.map { case (pid, f) => (pid, f.facilitatorsHash) }
-            )
-            if (forkedPeers.nonEmpty) facilities -- forkedPeers else facilities
-          }
-
-          _ <- (maybeFacilities, cleanFacilities).tupled.traverse_ {
-            case (original, clean) =>
-              val evicted = original.keySet -- clean.keySet
-              ConsensusLog
-                .warn(
-                  logger,
-                  Category.Fork,
-                  state.key.show,
-                  "n/a",
-                  Event.ForkedPeersEvicted,
-                  "evicted" -> evicted.size.toString,
-                  "remaining" -> clean.size.toString,
-                  "evictedPeers" -> evicted.toList.map(ConsensusLog.pid).mkString(",")
-                )
-                .whenA(evicted.nonEmpty)
-          }
-
-          result <- cleanFacilities.flatTraverse { facilities =>
-            val evictedPeers = state.facilitators.value.filterNot(facilities.contains).toSet
-            val updatedState: CurrencySnapshotConsensusState =
-              if (evictedPeers.nonEmpty)
-                state.copy[CurrencySnapshotKey, CurrencySnapshotStatus, CurrencyConsensusOutcome, CurrencyConsensusKind](
-                  facilitators = Facilitators(state.facilitators.value.filter(facilities.contains)),
-                  removedFacilitators = RemovedFacilitators(state.removedFacilitators.value ++ evictedPeers)
-                )
-              else state
-            toProposalsPhase(updatedState, facilities)
-          }
-        } yield result
-
-      private def toProposalsPhase(
-        state: CurrencySnapshotConsensusState,
-        facilities: SortedMap[PeerId, Facility]
-      ): F[Option[Transition]] = {
-        val (candidates, triggers) = facilities.foldMap(f => (f.candidates.value, f.trigger.toList))
-
-        // Compute hash UNION - include events ANY facilitator has, then sync missing
-        val allHashSets = facilities.values.map(_.eventHashes).toList
-        val unionHashes = allHashSets.reduceOption(_ union _).getOrElse(Set.empty[Hash])
-
-        val trigger = pickMajority(triggers).getOrElse(EventTrigger)
-
-        // Build map of hash -> ALL peers who have it (for resilient fetching).
-        // Previously used toMap which kept only the last peer per hash — if that peer was
-        // unavailable the event was silently dropped. Now we retain all candidates and try
-        // them in order until one succeeds.
-        val hashToPeers: Map[Hash, List[PeerId]] = facilities.toList.flatMap {
-          case (peerId, facility) => facility.eventHashes.map(_ -> peerId)
-        }
-          .groupMap(_._1)(_._2)
-
-        for {
-          // Get local hashes and identify what we're missing
-          localHashes <- eventMempool.getEventHashes
-          missingHashes = unionHashes -- localHashes
-
-          // Sync missing events from peers before building proposal
-          _ <- syncMissingEvents(missingHashes, hashToPeers).whenA(missingHashes.nonEmpty)
-
-          result <- buildProposalTransition(state, unionHashes, candidates, trigger)
-        } yield result.some
-      }
-
-      /** Sync missing events from peers who have them.
-        *
-        * For each missing hash we try each candidate peer in order, stopping as soon as one succeeds. This prevents a single unavailable
-        * peer from causing an event to be silently skipped for the round.
-        */
-      // TODO: Group by first-available peer and fetch in parallel (parTraverse) like dag-l0 does.
-      // Currently serializes per-hash requests; under load, adds latency proportional to missingHashes.size × RTT.
-      private def syncMissingEvents(
-        missingHashes: Set[Hash],
-        hashToPeers: Map[Hash, List[PeerId]]
-      ): F[Unit] =
-        missingHashes.toList.traverse_ { hash =>
-          hashToPeers.getOrElse(hash, Nil) match {
-            case Nil   => Async[F].unit
-            case peers =>
-              // foldLeftM short-circuits on first success: once a peer returns the event, remaining peers are skipped
-              peers
-                .foldLeftM(false) { (found, peerId) =>
-                  if (found) true.pure[F]
-                  else fetchEventFromPeer(peerId, hash)
-                }
-                .flatMap { fetched =>
-                  if (fetched) Async[F].unit
-                  else logger.warn(s"[EventSync] Could not fetch hash ${hash.show.take(8)} from any of ${peers.size} peers")
-                }
-          }
-        }
-
-      /** Attempt to fetch a single event hash from a peer. Returns true if the event was successfully added to the mempool. */
-      private def fetchEventFromPeer(peerId: PeerId, hash: Hash): F[Boolean] =
-        clusterStorage.getPeer(peerId).flatMap {
-          case None => false.pure[F]
-          case Some(peer) =>
-            eventGossipClient
-              .requestEvents(IWantRequest(Set(hash)))
-              .run(Peer.toP2PContext(peer))
-              .flatMap { response =>
-                response.events.traverse_ {
-                  case (_, signedEvent) => eventMempool.add(signedEvent).void
-                }.as(response.events.exists(_._1 === hash))
-              }
-              .handleErrorWith { err =>
-                logger
-                  .warn(s"[EventSync] Failed to fetch ${hash.show.take(8)} from peer ${peerId.show.take(8)}: ${err.getMessage}")
-                  .as(false)
-              }
-        }
-
-      private def buildProposalTransition(
-        state: CurrencySnapshotConsensusState,
-        commonHashes: Set[Hash],
-        candidates: Set[PeerId],
-        majorityTrigger: ConsensusTrigger
-      ): F[Transition] =
         HasherSelector[F].withCurrent { implicit hasher =>
-          for {
-            _ <- clearTimeTriggerIfNeeded(majorityTrigger)
-            facilitatorsHash <- hashFacilitators(state)
+          StateT[F, CurrencySnapshotConsensusState, F[Unit]] { state =>
+            if (state.lockStatus === LockStatus.Closed)
+              (state, Applicative[F].unit).pure[F]
+            else {
 
-            // Pull events from mempool using hash union across all facilitator declarations
-            mempoolData <- eventMempool.getMultiple(commonHashes).map { hashToHashed =>
-              val events = hashToHashed.values.map(_.signed.value).toSet
-              val hashToEvent = hashToHashed.map { case (h, hashed) => h -> hashed.signed.value }
-              (events, hashToEvent)
-            }
-            (mempoolEvents, mempoolHashToEvent) = mempoolData
+              state.status match {
+                case CollectingFacilities(_, ownFacilitatorsHash) =>
+                  for {
+                    expectedDomain <- declarationDomain(state, ownFacilitatorsHash)
+                    maybeFacilities <- maybeGetAllDeclarations(state, resources, config)(_.facility.filter(_.domain === expectedDomain))
+                    result <- maybeFacilities match {
+                      case None => none[(CurrencySnapshotConsensusState, F[Unit])].pure[F]
+                      case Some(facilities) =>
+                        val candidateSelection = selectCandidates(
+                          state.facilitators.value.toSet,
+                          facilities.valuesIterator.flatMap(_.candidates.value).toSet,
+                          state.lastOutcome.finished.candidateCursor,
+                          config.maxFacilitatorCount.fold(Int.MaxValue)(_.value)
+                        )
+                        val candidates = candidateSelection.candidates
+                        val majorityTrigger = selectFacilityTrigger(facilities.valuesIterator.map(_.trigger).toList)
 
-            (artifact, context, returnedEvents) <- createArtifact(state, majorityTrigger, mempoolEvents)
+                        recoverIfForking[F](ownFacilitatorsHash, facilitatorsObservationName, restartService, nodeStorage, leavingDelay)(
+                          facilities.map { case (peerId, facility) => peerId -> facility.facilitatorsHash }
+                        ) >> {
+                          resolveFacilityEvents(facilities).flatMap {
+                            case None => none[(CurrencySnapshotConsensusState, F[Unit])].pure[F]
+                            case Some((_, hashToEvent)) =>
+                              Applicative[F].whenA(majorityTrigger === TimeTrigger)(consensusStorage.clearTimeTrigger) >>
+                                ownFacilitatorsHash.pure[F].flatMap { facilitatorsHash =>
+                                  for {
+                                    created <- consensusFns.createProposalArtifactWithDisposition(
+                                      state.key,
+                                      state.lastOutcome.finished.signedMajorityArtifact,
+                                      state.lastOutcome.finished.context,
+                                      hasher,
+                                      majorityTrigger,
+                                      hashToEvent.values.toSet,
+                                      state.facilitators.value.toSet,
+                                      getGlobalSnapshotByOrdinal
+                                    )
+                                    artifact = created.artifact
+                                    context = created.context
+                                    returnedEvents = retainedAfterProposal(created.awaitingEvents, created.rejectedEvents)
+                                    returnedEventHashes = SortedSet.from(hashToEvent.iterator.collect {
+                                      case (hash, event) if returnedEvents.contains(event) => hash
+                                    })(hashOrdering)
+                                    acceptedEventHashes = SortedSet.from(hashToEvent.keySet -- returnedEventHashes)(hashOrdering)
+                                    hash <- artifact.hash
+                                    parentHash <- parentArtifactHash(state)
+                                    proposal = Proposal(
+                                      hash,
+                                      AttemptDomain(facilitatorsHash, parentHash, state.lastOutcome.finished.binaryArtifactHash)
+                                    )
+                                    // Preserve both awaiting and rejected events for a later parent. Currency acceptance can reject an
+                                    // event against the current Currency/GL0 state even though it becomes valid after a subsequent
+                                    // snapshot (token-lock and spend workflows rely on this). Move returned work to the FIFO tail so one
+                                    // permanently invalid entry cannot consume the bounded proposal head forever. Only
+                                    // clearCommittedEvents removes events, after the winning artifact is persisted.
+                                    effect = eventMempool.deferToBack(returnedEventHashes.toSet) >>
+                                      consensusStorage.addProposal(selfId, state.key, proposal, proposal.domain.some) >>
+                                      consensusStorage.addArtifact(state.key, artifact).void >>
+                                      gossip.spread(ConsensusPeerDeclaration(state.key, proposal)) >>
+                                      gossip.spreadCommon(ConsensusArtifact(state.key, artifact))
+                                    newState = state.copy(status =
+                                      identity[CurrencySnapshotStatus](
+                                        CollectingProposals(
+                                          majorityTrigger,
+                                          ArtifactInfo(artifact, context, hash),
+                                          candidates,
+                                          acceptedEventHashes,
+                                          facilitatorsHash
+                                        )
+                                      )
+                                    )
+                                  } yield (newState -> effect).some
+                                }
+                          }
+                        }
+                    }
+                  } yield result
 
-            // Clear included events from mempool (events not returned were included)
-            includedHashes = {
-              val returnedSet = returnedEvents.toSet
-              mempoolHashToEvent.collect {
-                case (hash, event) if !returnedSet.contains(event) => hash
-              }.toSet
-            }
-            _ <- eventMempool.clearIncluded(includedHashes)
-
-            hash <- hashArtifact(artifact)
-            isLeader = selfId === state.leader
-            role = if (isLeader) "LEADER" else "FOLLOWER"
-            withdrawnCount = state.withdrawnFacilitators.value.size
-            _ <- logger.info(
-              s"[CONSENSUS:$role] FACILITIES->PROPOSALS key=${state.key.show} ordinal=${artifact.ordinal.show} trigger=$majorityTrigger " +
-                s"hash=${hash.show.take(8)}... facilitators=${state.facilitators.value.size} candidates=${candidates.size} " +
-                s"leader=${state.leader.show.take(8)}... self=${selfId.show.take(8)}... view=${state.viewNumber}" +
-                (if (withdrawnCount > 0) s" withdrawn=$withdrawnCount" else "") +
-                s" facilitatorsHash=${facilitatorsHash.show.take(8)}... lastSnapshotHash=${state.lastOutcome.finished.snapshotHash.show
-                    .take(8)}... entropy=${state.entropy.show.take(8)}..."
-            )
-          } yield
-            Transition(
-              newState = state.copy(status =
-                CollectingProposals(
-                  majorityTrigger,
-                  ArtifactInfo(artifact, context, hash),
-                  Candidates(candidates),
-                  facilitatorsHash,
-                  state.lastOutcome.finished.snapshotHash
-                )
-              ),
-              sideEffect =
-                if (isLeader)
-                  spreadProposal(state, state.key, hash, facilitatorsHash, artifact, state.lastOutcome.finished.snapshotHash)
-                else
-                  Applicative[F].unit
-            )
-        }
-
-      // =========================================================================
-      // COLLECTING PROPOSALS → COLLECTING SIGNATURES
-      // =========================================================================
-
-      // ---- Leader-based proposal resolution ----
-      // Only the leader spreads a Proposal + ConsensusArtifact. Non-leaders wait for the leader's
-      // proposal to arrive via gossip, then validate the leader's artifact to obtain the context
-      // needed for signing. If the leader's hash matches our own artifact, we use our local
-      // ArtifactInfo directly (no extra validation needed).
-
-      private def advanceFromProposals(
-        state: CurrencySnapshotConsensusState,
-        status: CollectingProposals,
-        resources: ConsensusResources[CurrencySnapshotArtifact, CurrencyConsensusKind]
-      )(implicit hasher: Hasher[F]): F[Option[Transition]] = {
-        // Guard: if we already withdrew from this round, don't re-enter validation.
-        // Without this, a validation failure (which returns none[Transition]) causes a hot loop:
-        // the leader's proposal stays in resources, so every checkUpdate re-enters here,
-        // re-validates, re-fails, and re-withdraws (7+/sec observed in production).
-        val alreadyWithdrawn =
-          resources.withdrawalsMap.get(selfId).contains(CurrencyConsensusKind.Signature: CurrencyConsensusKind) ||
-            state.withdrawnFacilitators.value.contains(selfId)
-
-        if (alreadyWithdrawn)
-          none[Transition].pure[F]
-        else {
-          val leader = state.leader
-          val maybeLeaderProposal = resources.peerDeclarationsMap.get(leader).flatMap(_.proposal)
-
-          maybeLeaderProposal match {
-            case Some(leaderProposal) =>
-              for {
-                // Skip facilitatorsHash fork check when view > 0 (eviction), solo→multi transition,
-                // or during joining grace period (peer quality scores haven't converged yet).
-                lastSolo <- wasLastRoundSolo
-                inGrace <- nodeStorage.isInJoiningGracePeriod
-                _ <- checkForkByFacilitatorsHash(
-                  SortedMap(leader -> leaderProposal),
-                  status.facilitatorsHash
-                )(_.facilitatorsHash).whenA(state.viewNumber === 0 && !lastSolo && !inGrace)
-                _ <- checkForkByLastSnapshotHash(
-                  SortedMap(leader -> leaderProposal),
-                  status.lastSnapshotHash
-                )
-                result <- resolveLeaderProposal(state, status, resources, leaderProposal)
-              } yield result
-            case None =>
-              if (selfId === state.leader)
-                // Leader (possibly after view change) — spread proposal so peers can advance
-                logger.info(
-                  s"[CONSENSUS:LEADER] Re-spreading proposal key=${state.key.show} hash=${status.proposalArtifactInfo.hash.show.take(8)}... " +
-                    s"targets=${state.facilitators.value.size} view=${state.viewNumber}"
-                ) >>
-                  spreadProposal(
-                    state,
-                    state.key,
-                    status.proposalArtifactInfo.hash,
-                    status.facilitatorsHash,
-                    status.proposalArtifactInfo.artifact,
-                    status.lastSnapshotHash
-                  ).as(none[Transition])
-              else
-                none[Transition].pure[F]
-          }
-        }
-      }
-
-      private def resolveLeaderProposal(
-        state: CurrencySnapshotConsensusState,
-        status: CollectingProposals,
-        resources: ConsensusResources[CurrencySnapshotArtifact, CurrencyConsensusKind],
-        leaderProposal: Proposal
-      )(implicit hasher: Hasher[F]): F[Option[Transition]] = {
-        val role = if (selfId === state.leader) "LEADER" else "FOLLOWER"
-        if (leaderProposal.hash === status.proposalArtifactInfo.hash) {
-          // Leader's artifact matches our own — use local ArtifactInfo (avoids re-validation)
-          logger.info(
-            s"[CONSENSUS:$role] PROPOSALS->SIGNATURES key=${state.key.show} matchesOwn=true hash=${leaderProposal.hash.show.take(8)}... " +
-              s"trigger=${status.majorityTrigger} leader=${state.leader.show.take(8)}... self=${selfId.show.take(8)}... view=${state.viewNumber}"
-          ) >>
-            Metrics[F].incrementCounter("dag_consensus_proposal_affinity_match") >>
-            buildSignatureTransition(state, status, status.proposalArtifactInfo, List(leaderProposal.hash)).map(_.some)
-        } else {
-          // Leader proposed a different artifact — validate theirs
-          resources.artifacts.get(leaderProposal.hash) match {
-            case Some(leaderArtifact) =>
-              validateLeaderArtifact(state, status, leaderArtifact, leaderProposal.hash).flatMap {
-                case Right(leaderInfo) =>
-                  logger.info(
-                    s"[CONSENSUS:$role] PROPOSALS->SIGNATURES key=${state.key.show} matchesOwn=false " +
-                      s"leaderHash=${leaderProposal.hash.show.take(8)}... ownHash=${status.proposalArtifactInfo.hash.show.take(8)}... " +
-                      s"trigger=${status.majorityTrigger} leader=${state.leader.show.take(8)}... self=${selfId.show.take(8)}... view=${state.viewNumber}"
-                  ) >>
-                    Metrics[F].incrementCounter("dag_consensus_proposal_affinity_mismatch_accepted") >>
-                    buildSignatureTransition(state, status, leaderInfo, List(leaderProposal.hash)).map(_.some)
-                case Left(invalidArtifact) =>
-                  val diffDetail = describeInvalidArtifact(invalidArtifact)
-                  logger.warn(
-                    s"[CONSENSUS:$role] Leader proposal FAILED validation key=${state.key.show} " +
-                      s"leaderHash=${leaderProposal.hash.show.take(8)}... ownHash=${status.proposalArtifactInfo.hash.show.take(8)}... " +
-                      s"leader=${state.leader.show.take(8)}... view=${state.viewNumber} reason=$diffDetail"
-                  ) >>
-                    logger.info(
-                      s"[CONSENSUS:$role] Withdrawing from round key=${state.key.show} reason=proposal_validation_failed"
+                case CollectingProposals(majorityTrigger, proposalInfo, candidates, ownAcceptedEventHashes, ownFacilitatorsHash) =>
+                  for {
+                    expectedDomain <- declarationDomain(state, ownFacilitatorsHash)
+                    maybeAllProposals <- maybeGetAllDeclarations(state, resources, config)(_.proposal.filter(_.domain === expectedDomain))
+                    result <- maybeAllProposals.traverseTap(d =>
+                      recoverIfForking(ownFacilitatorsHash, facilitatorsObservationName, restartService, nodeStorage, leavingDelay)(d.map {
+                        case (peerId, proposal) => (peerId, proposal.facilitatorsHash)
+                      })
                     ) >>
-                    gossip.spread(ConsensusWithdrawPeerDeclaration(state.key, CurrencyConsensusKind.Signature: CurrencyConsensusKind)) >>
-                    Metrics[F].incrementCounter("dag_consensus_proposal_validation_failure") >>
-                    Metrics[F].incrementCounter("dag_consensus_withdrawal_sent") >>
-                    none[Transition].pure[F]
+                      maybeAllProposals
+                        .map(allProposals => allProposals.values.toList.map(_.hash))
+                        .flatTraverse { allProposalHashes =>
+                          pickValidatedMajorityArtifact(
+                            proposalInfo,
+                            state.lastOutcome.finished.signedMajorityArtifact,
+                            state.lastOutcome.finished.context,
+                            majorityTrigger,
+                            resources,
+                            allProposalHashes,
+                            state.facilitators.value.toSet,
+                            consensusFns,
+                            getGlobalSnapshotByOrdinal
+                          ).flatMap { maybeMajorityArtifactInfo =>
+                            ownFacilitatorsHash.pure[F].flatMap { facilitatorsHash =>
+                              maybeMajorityArtifactInfo.traverse { majorityArtifactInfo =>
+                                val acceptedEventHashes =
+                                  if (majorityArtifactInfo.hash === proposalInfo.hash) ownAcceptedEventHashes else SortedSet.empty[Hash]
+                                val feeContextKey = CurrencyFeeContextKey(state.key, majorityArtifactInfo.hash)
+                                val newState =
+                                  state.copy(status =
+                                    identity[CurrencySnapshotStatus](
+                                      CollectingSignatures(
+                                        majorityArtifactInfo,
+                                        majorityTrigger,
+                                        candidates,
+                                        acceptedEventHashes,
+                                        facilitatorsHash
+                                      )
+                                    )
+                                  )
+                                for {
+                                  _ <- requireFeeContextReceipt(feeContextKey, feeContextReceiptStorage.get)
+                                  parentHash <- parentArtifactHash(state)
+                                  signature <- Signature.fromHash(keyPair.getPrivate, majorityArtifactInfo.hash)
+                                  declaration = MajoritySignature(
+                                    signature,
+                                    majorityArtifactInfo.hash,
+                                    AttemptDomain(facilitatorsHash, parentHash, state.lastOutcome.finished.binaryArtifactHash)
+                                  )
+                                  effect = feeContextReceiptStorage
+                                    .retainSelected(feeContextKey)
+                                    .void >> consensusStorage.addSignature(selfId, state.key, declaration, declaration.domain.some) >>
+                                    gossip.spread(ConsensusPeerDeclaration(state.key, declaration)) >>
+                                    Metrics[F].recordDistribution(
+                                      "dag_consensus_proposal_affinity",
+                                      proposalAffinity(allProposalHashes, proposalInfo.hash)
+                                    )
+                                } yield (newState, effect)
+                              }
+                            }
+                          }
+                        }
+                  } yield result
+
+                case CollectingSignatures(
+                      majorityArtifactInfo,
+                      majorityTrigger,
+                      candidates,
+                      acceptedEventHashes,
+                      ownFacilitatorsHash
+                    ) =>
+                  for {
+                    expectedDomain <- declarationDomain(state, ownFacilitatorsHash)
+                    maybeAllSignatures <- maybeGetAllDeclarations(state, resources, config)(_.signature.filter(_.domain === expectedDomain))
+                    result <- maybeAllSignatures
+                      .traverseTap(signatures =>
+                        recoverIfForking(ownFacilitatorsHash, facilitatorsObservationName, restartService, nodeStorage, leavingDelay)(
+                          signatures.map {
+                            case (peerId, majoritySignature) => (peerId, majoritySignature.facilitatorsHash)
+                          }
+                        )
+                      )
+                      .flatMap { maybeSignatures =>
+                        maybeSignatures
+                          .map(_.filter { case (_, signature) => signature.artifactHash === majorityArtifactInfo.hash })
+                          .map(_.map { case (id, signature) => SignatureProof(PeerId._Id.get(id), signature.signature) }.toList)
+                          .traverse { allSignatures =>
+                            allSignatures
+                              .filterA(verifySignatureProof(majorityArtifactInfo.hash, _))
+                              .flatTap { validSignatures =>
+                                logger
+                                  .warn(
+                                    s"Removed ${(allSignatures.size - validSignatures.size).show} invalid signatures during consensus for key ${state.key.show}, " +
+                                      s"${validSignatures.size.show} valid signatures left"
+                                  )
+                                  .whenA(allSignatures.size =!= validSignatures.size)
+                              }
+                              .map(valid => Option.when(valid.size === state.facilitators.value.size)(valid))
+                          }
+                          .flatMap { maybeOnlyValidSignatures =>
+                            ownFacilitatorsHash.pure[F].flatMap { facilitatorsHash =>
+                              maybeOnlyValidSignatures.flatten.flatMap(sigs => NonEmptySet.fromSet(sigs.toSortedSet)).traverse {
+                                validSignaturesNes =>
+                                  val signedArtifact = Signed(majorityArtifactInfo.artifact, validSignaturesNes)
+                                  val maybeStakingAddress = fetchStakingAddress(state.lastOutcome.finished.context.snapshotInfo)
+
+                                  for {
+                                    binary <- stateChannelSnapshotService.createSynchronousBinaryValue(
+                                      signedArtifact,
+                                      state.lastOutcome.finished.binaryArtifactHash,
+                                      maybeStakingAddress
+                                    )
+                                    binaryHash <- binary.hash
+                                    signature <- Signature.fromHash(keyPair.getPrivate, binaryHash)
+                                    parentHash <- parentArtifactHash(state)
+                                    declaration = BinarySignature(
+                                      signature,
+                                      binaryHash,
+                                      AttemptDomain(facilitatorsHash, parentHash, state.lastOutcome.finished.binaryArtifactHash)
+                                    )
+                                    newState = state.copy(status =
+                                      identity[CurrencySnapshotStatus](
+                                        CollectingBinarySignatures(
+                                          signedArtifact,
+                                          majorityArtifactInfo.context,
+                                          binary,
+                                          majorityTrigger,
+                                          candidates,
+                                          acceptedEventHashes,
+                                          facilitatorsHash
+                                        )
+                                      )
+                                    )
+                                    effect = consensusStorage.addBinarySignature(selfId, state.key, declaration, declaration.domain.some) >>
+                                      gossip.spread(ConsensusPeerDeclaration(state.key, declaration))
+                                  } yield (newState, effect)
+                              }
+                            }
+                          }
+                      }
+                  } yield result
+
+                case CollectingBinarySignatures(
+                      signedMajorityArtifact,
+                      context,
+                      binary,
+                      majorityTrigger,
+                      candidates,
+                      acceptedEventHashes,
+                      ownFacilitatorsHash
+                    ) =>
+                  {
+                    for {
+                      expectedDomain <- OptionT.liftF(declarationDomain(state, ownFacilitatorsHash))
+                      maybeAllBinarySignatures <- OptionT.liftF(
+                        maybeGetAllDeclarations(state, resources, config)(_.binarySignature.filter(_.domain === expectedDomain))
+                      )
+                      binarySignatures <- OptionT.fromOption[F](maybeAllBinarySignatures)
+                      _ <- OptionT.liftF(
+                        recoverIfForking(ownFacilitatorsHash, facilitatorsObservationName, restartService, nodeStorage, leavingDelay)(
+                          binarySignatures.map { case (peerId, binarySignature) => (peerId, binarySignature.facilitatorsHash) }
+                        )
+                      )
+                      binaryHash <- OptionT.liftF(binary.hash)
+                      matchingBinarySignatures = binarySignatures.filter { case (_, declaration) => declaration.binaryHash === binaryHash }
+                      allSignatures = matchingBinarySignatures.map {
+                        case (id, bs) => SignatureProof(PeerId._Id.get(id), bs.signature)
+                      }.toList
+                      validSignatures <- OptionT.liftF(allSignatures.filterA(verifySignatureProof(binaryHash, _)))
+                      _ <- OptionT.liftF {
+                        logger
+                          .warn(
+                            s"Removed ${(allSignatures.size - validSignatures.size).show} invalid binary signatures during consensus for key ${state.key.show}, " +
+                              s"${validSignatures.size.show} valid signatures left"
+                          )
+                          .whenA(allSignatures.size =!= validSignatures.size)
+                      }
+                      _ <- OptionT.fromOption[F](Option.when(validSignatures.size === state.facilitators.value.size)(()))
+                      validSignaturesNes <- OptionT.fromOption(NonEmptySet.fromSet(validSignatures.toSortedSet))
+                      projectedMembership <- OptionT.liftF(
+                        projectNextRoundMembership(
+                          state.facilitators.value,
+                          candidates.value,
+                          state.lastOutcome.finished.candidateCursor,
+                          config.maxFacilitatorCount.fold(Int.MaxValue)(_.value),
+                          peerId => seedlist.forall(_.map(_.peerId).contains(peerId))
+                        )(consensusFns.facilitatorFilter(signedMajorityArtifact, context, _))
+                      )
+                      _ <- OptionT.liftF(
+                        logger
+                          .error(
+                            s"Refusing to finish Currency ordinal=${state.key.show}: the signed child leaves no eligible incumbent"
+                          )
+                          .whenA(projectedMembership.isEmpty)
+                      )
+                      (nextIncumbents, finalCandidates, candidateCursor) <- OptionT.fromOption[F](projectedMembership)
+                      facilitatorsHash <- OptionT.liftF(nextIncumbents.hash)
+                      finalSignedBinary = Signed(binary, validSignaturesNes)
+                      hashedBinary <- OptionT.liftF(finalSignedBinary.toHashed)
+                      parentArtifact = state.lastOutcome.finished.signedMajorityArtifact
+                      parentGlobalSnapshotOrdinal = parentArtifact.value.globalSyncView
+                        .map(_.ordinal)
+                        .getOrElse(SnapshotOrdinal.MinValue)
+                      effect = stateChannelSnapshotService.prepareBinaryPublication(signedMajorityArtifact, hashedBinary) >>
+                        stateChannelSnapshotService
+                          .persist(
+                            signedMajorityArtifact,
+                            context,
+                            parentArtifact.value.dataApplication,
+                            parentGlobalSnapshotOrdinal
+                          )
+                          .flatMap { persisted =>
+                            if (persisted)
+                              stateChannelSnapshotService.commitBinaryPublication(
+                                hashedBinary.hash,
+                                signedMajorityArtifact,
+                                context.snapshotInfo
+                              ) >>
+                                maybeDataApplication.traverse_ { da =>
+                                  signedMajorityArtifact.toHashed >>= da.onSnapshotConsensusResult
+                                }.handleErrorWith(logger.error(_)("Unhandled exception during onSnapshotConsensusResult")) >>
+                                clearCommittedEvents(signedMajorityArtifact.value) >>
+                                stateChannelSnapshotService.enqueueBinary(hashedBinary, state.key)
+                            else
+                              // The retained effect starts above at prepareBinaryPublication, so
+                              // its next attempt creates a fresh prepared receipt before retrying
+                              // the exact install. Move the node into ordinary download repair but
+                              // do not complete the effect: doing so would let Finished advance
+                              // without the artifact/context and binary being durable.
+                              stateChannelSnapshotService.abortPreparedBinaryPublication(hashedBinary.hash) >>
+                                Metrics[F].incrementCounter("dag_currency_consensus_persistence_reanchor_total").attempt.void >>
+                                nodeStorage
+                                  .tryModifyStateGetResult(
+                                    Set[NodeState](NodeState.Ready, NodeState.WaitingForReady),
+                                    NodeState.WaitingForDownload
+                                  )
+                                  .void >>
+                                new IllegalStateException(
+                                  s"Currency consensus artifact persistence rejected ordinal=${state.key.show}; " +
+                                    "binary was not published and local download reconciliation is required"
+                                ).raiseError[F, Unit]
+                          }
+
+                      newState = state.copy(
+                        facilitators = Facilitators(nextIncumbents),
+                        status = identity[CurrencySnapshotStatus](
+                          Finished(
+                            signedMajorityArtifact,
+                            hashedBinary.hash,
+                            context,
+                            majorityTrigger,
+                            finalCandidates,
+                            facilitatorsHash,
+                            candidateCursor
+                          )
+                        )
+                      )
+                    } yield (newState, effect)
+                  }.value
+
+                case Finished(_, _, _, _, _, _, _) =>
+                  none[(CurrencySnapshotConsensusState, F[Unit])].pure[F]
               }
-            case None =>
-              // Leader's artifact not yet received via gossip — wait
-              none[Transition].pure[F]
-          }
-        }
-      }
-
-      private def validateLeaderArtifact(
-        state: CurrencySnapshotConsensusState,
-        status: CollectingProposals,
-        artifact: CurrencySnapshotArtifact,
-        hash: Hash
-      )(implicit hasher: Hasher[F]): F[Either[InvalidArtifact, ArtifactInfo[CurrencySnapshotArtifact, CurrencySnapshotContext]]] =
-        consensusFns
-          .validateArtifact(
-            state.lastOutcome.finished.signedMajorityArtifact,
-            state.lastOutcome.finished.context,
-            status.majorityTrigger,
-            artifact,
-            state.facilitators.value.toSet,
-            getGlobalSnapshotByOrdinal
-          )
-          .map {
-            case Right((validatedArtifact, context)) =>
-              ArtifactInfo(validatedArtifact, context, hash).asRight[InvalidArtifact]
-            case Left(err) =>
-              err.asLeft[ArtifactInfo[CurrencySnapshotArtifact, CurrencySnapshotContext]]
-          }
-
-      /** Produces a human-readable description of why the leader's artifact failed validation. */
-      private def describeInvalidArtifact(err: InvalidArtifact): String = err match {
-        case CurrencyArtifactMismatch(errors) =>
-          val descriptions = errors.map {
-            case SnapshotDifferentThanExpected(expected, actual) =>
-              val diffs = List.newBuilder[String]
-              if (expected.ordinal =!= actual.ordinal) diffs += s"ordinal(leader=${expected.ordinal.show},own=${actual.ordinal.show})"
-              if (expected.height =!= actual.height) diffs += s"height(leader=${expected.height.show},own=${actual.height.show})"
-              if (expected.blocks.size != actual.blocks.size) diffs += s"blocks(leader=${expected.blocks.size},own=${actual.blocks.size})"
-              if (expected.rewards.size != actual.rewards.size)
-                diffs += s"rewards(leader=${expected.rewards.size},own=${actual.rewards.size})"
-              if (expected.lastSnapshotHash =!= actual.lastSnapshotHash)
-                diffs += s"lastSnapshotHash(leader=${expected.lastSnapshotHash.show.take(8)},own=${actual.lastSnapshotHash.show.take(8)})"
-              if (expected.tips =!= actual.tips) diffs += "tipsDiffer"
-              if (expected.stateProof =!= actual.stateProof) diffs += "stateProofDiffers"
-              val result = diffs.result()
-              if (result.isEmpty) "SnapshotDifferentThanExpected(no field-level diff — possible serialization difference)"
-              else s"SnapshotDifferentThanExpected[${result.mkString(",")}]"
-            case SomeBlocksWereNotAccepted(awaiting, rejected) =>
-              s"SomeBlocksWereNotAccepted(awaiting=${awaiting.size},rejected=${rejected.size})"
-            case other =>
-              other.show
-          }
-          s"CurrencyArtifactMismatch[${descriptions.mkString(";")}]"
-        case other =>
-          other.getClass.getSimpleName
-      }
-
-      private def buildSignatureTransition(
-        state: CurrencySnapshotConsensusState,
-        status: CollectingProposals,
-        majorityInfo: ArtifactInfo[CurrencySnapshotArtifact, CurrencySnapshotContext],
-        proposalHashes: List[Hash]
-      )(implicit hasher: Hasher[F]): F[Transition] =
-        for {
-          facilitatorsHash <- state.facilitators.value.hash
-          signature <- Signature.fromHash(keyPair.getPrivate, majorityInfo.hash)
-          _ <- recordProposalAffinity(proposalHashes, status.proposalArtifactInfo.hash)
-        } yield
-          Transition(
-            newState = state.copy(status =
-              CollectingSignatures(
-                majorityInfo,
-                status.majorityTrigger,
-                status.candidates,
-                facilitatorsHash,
-                state.lastOutcome.finished.snapshotHash
-              )
-            ),
-            sideEffect = spreadSignature(state, state.key, signature, facilitatorsHash, state.lastOutcome.finished.snapshotHash)
-          )
-
-      // =========================================================================
-      // COLLECTING SIGNATURES → COLLECTING BINARY SIGNATURES
-      // =========================================================================
-
-      private def advanceFromSignatures(
-        state: CurrencySnapshotConsensusState,
-        status: CollectingSignatures,
-        resources: ConsensusResources[CurrencySnapshotArtifact, CurrencyConsensusKind]
-      ): F[Option[Transition]] =
-        for {
-          maybeSignatures <- maybeGetAllDeclarations(state, resources)(_.signature)
-          maybeFacilities <- maybeGetAllDeclarations(state, resources)(_.facility)
-          // Skip facilitatorsHash fork check when view > 0 (eviction), solo→multi transition,
-          // or during joining grace period (peer quality scores haven't converged yet).
-          lastSolo2 <- wasLastRoundSolo
-          inGrace2 <- nodeStorage.isInJoiningGracePeriod
-          _ <- maybeSignatures
-            .traverse_(checkForkByFacilitatorsHash(_, status.facilitatorsHash)(_.facilitatorsHash))
-            .whenA(state.viewNumber === 0 && !lastSolo2 && !inGrace2)
-          _ <- maybeSignatures.traverse_(checkForkByLastSnapshotHash(_, status.lastSnapshotHash))
-          maybeGlobalOrd = extractGlobalSnapshotOrdinal(maybeFacilities)
-          result <- (maybeGlobalOrd, maybeSignatures) match {
-            case (Some(globalOrd), Some(signatures)) =>
-              HasherSelector[F].withCurrent { implicit hs =>
-                toBinarySignaturesPhase(state, status, globalOrd, signatures)
-              }
-            case _ =>
-              none[Transition].pure[F]
-          }
-        } yield result
-
-      private def extractGlobalSnapshotOrdinal(maybeFacilities: Option[SortedMap[PeerId, Facility]]): Option[SnapshotOrdinal] =
-        maybeFacilities
-          .map(_.values.map(_.lastGlobalSnapshotOrdinal).toList)
-          .flatMap(pickMajority(_))
-
-      private def toBinarySignaturesPhase(
-        state: CurrencySnapshotConsensusState,
-        status: CollectingSignatures,
-        globalOrdinal: SnapshotOrdinal,
-        signatures: SortedMap[PeerId, MajoritySignature]
-      )(implicit hasher: Hasher[F]): F[Option[Transition]] = {
-        val proofs = signatures.map { case (id, sig) => SignatureProof(PeerId._Id.get(id), sig.signature) }.toList
-
-        for {
-          valid <- proofs.filterA(verifySignatureProof(status.majorityArtifactInfo.hash, _))
-          _ <- logInvalidSignatures(state.key, proofs.size, valid.size)
-          role = if (selfId === state.leader) "LEADER" else "FOLLOWER"
-          _ <- logger.info(
-            s"[CONSENSUS:$role] SIGNATURES->BINARY_SIGNATURES key=${state.key.show} signatures=${valid.size}/${proofs.size} " +
-              s"hash=${status.majorityArtifactInfo.hash.show.take(8)}... trigger=${status.majorityTrigger} globalOrdinal=${globalOrdinal.show} " +
-              s"leader=${state.leader.show.take(8)}... self=${selfId.show.take(8)}... view=${state.viewNumber}"
-          )
-          result <- buildBinaryTransition(state, status, valid, globalOrdinal)
-        } yield result
-      }
-
-      private def buildBinaryTransition(
-        state: CurrencySnapshotConsensusState,
-        status: CollectingSignatures,
-        validSignatures: List[SignatureProof],
-        globalOrdinal: SnapshotOrdinal
-      )(implicit hasher: Hasher[F]): F[Option[Transition]] =
-        state.facilitators.value.hash.flatMap { facilitatorsHash =>
-          NonEmptySet.fromSet(validSignatures.toSortedSet).traverse { signaturesNes =>
-            val signedArtifact = Signed(status.majorityArtifactInfo.artifact, signaturesNes)
-            val stakingAddress = fetchStakingAddress(state.lastOutcome.finished.context.snapshotInfo)
-
-            stateChannelSnapshotService
-              .createBinary(signedArtifact, state.lastOutcome.finished.binaryArtifactHash, globalOrdinal.some, stakingAddress)
-              .map { signedBinary =>
-                Transition(
-                  newState = state.copy(status =
-                    CollectingBinarySignatures(
-                      signedArtifact,
-                      status.majorityArtifactInfo.context,
-                      signedBinary.value,
-                      status.majorityTrigger,
-                      status.candidates,
-                      facilitatorsHash,
-                      state.lastOutcome.finished.snapshotHash
-                    )
-                  ),
-                  sideEffect = spreadBinarySignature(
-                    state,
-                    state.key,
-                    signedBinary.proofs.head.signature,
-                    facilitatorsHash,
-                    state.lastOutcome.finished.snapshotHash
-                  )
-                )
-              }
-          }
-        }
-
-      // =========================================================================
-      // COLLECTING BINARY SIGNATURES → FINISHED
-      // =========================================================================
-
-      private def advanceFromBinarySignatures(
-        state: CurrencySnapshotConsensusState,
-        status: CollectingBinarySignatures,
-        resources: ConsensusResources[CurrencySnapshotArtifact, CurrencyConsensusKind]
-      ): F[Option[Transition]] =
-        for {
-          maybeBinarySignatures <- maybeGetAllDeclarations(state, resources)(_.binarySignature)
-          // Skip facilitatorsHash fork check when view > 0 (eviction), solo→multi transition,
-          // or during joining grace period (peer quality scores haven't converged yet).
-          lastSolo3 <- wasLastRoundSolo
-          inGrace3 <- nodeStorage.isInJoiningGracePeriod
-          _ <- maybeBinarySignatures
-            .traverse_(checkForkByFacilitatorsHash(_, status.facilitatorsHash)(_.facilitatorsHash))
-            .whenA(state.viewNumber === 0 && !lastSolo3 && !inGrace3)
-          _ <- maybeBinarySignatures.traverse_(checkForkByLastSnapshotHash(_, status.lastSnapshotHash))
-          result <- maybeBinarySignatures.flatTraverse(toFinishedPhase(state, status, _))
-        } yield result
-
-      private def toFinishedPhase(
-        state: CurrencySnapshotConsensusState,
-        status: CollectingBinarySignatures,
-        signatures: SortedMap[PeerId, BinarySignature]
-      ): F[Option[Transition]] =
-        HasherSelector[F].withCurrent { implicit hasher =>
-          val proofs = signatures.map { case (id, bs) => SignatureProof(PeerId._Id.get(id), bs.signature) }.toList
-
-          for {
-            binaryHash <- status.binary.hash
-            valid <- proofs.filterA(verifySignatureProof(binaryHash, _))
-            _ <- logInvalidBinarySignatures(state.key, proofs.size, valid.size)
-            role = if (selfId === state.leader) "LEADER" else "FOLLOWER"
-            _ <- logger.info(
-              s"[CONSENSUS:$role] BINARY_SIGNATURES->FINISHED key=${state.key.show} ordinal=${status.signedMajorityArtifact.ordinal.show} " +
-                s"binarySignatures=${valid.size}/${proofs.size} binaryHash=${binaryHash.show.take(8)}... " +
-                s"trigger=${status.majorityTrigger} leader=${state.leader.show.take(8)}... self=${selfId.show.take(8)}... view=${state.viewNumber}"
-            )
-            result <- buildFinishedTransition(state, status, valid)
-          } yield result
-        }
-
-      private def buildFinishedTransition(
-        state: CurrencySnapshotConsensusState,
-        status: CollectingBinarySignatures,
-        validSignatures: List[SignatureProof]
-      )(implicit hasher: Hasher[F]): F[Option[Transition]] =
-        for {
-          facilitatorsHash <- state.facilitators.value.hash
-          // Use the artifact hash (without signatures) for determinism across nodes.
-          // signedMajorityArtifact.hash includes signatures, which can differ per node
-          // when quorum < total, causing non-deterministic snapshotHash.
-          snapshotHash <- status.signedMajorityArtifact.value.hash
-
-          result <- NonEmptySet.fromSet(validSignatures.toSortedSet).traverse { signaturesNes =>
-            val finalSignedBinary = Signed(status.binary, signaturesNes)
-            finalSignedBinary.toHashed.map { hashedBinary =>
-              Transition(
-                newState = state.copy(status =
-                  Finished(
-                    status.signedMajorityArtifact,
-                    hashedBinary.hash,
-                    status.context,
-                    status.majorityTrigger,
-                    status.candidates,
-                    facilitatorsHash,
-                    snapshotHash
-                  )
-                ),
-                sideEffect = persistAndGossip(status.signedMajorityArtifact, hashedBinary, state, status.context)
-              )
+            }.map { maybeStateAndEffect =>
+              maybeStateAndEffect.map { case (state, effect) => (state.copy(lockStatus = LockStatus.Open), effect) }
+                .getOrElse((state, Applicative[F].unit))
             }
           }
-        } yield result
-
-      private def hashFacilitators(state: CurrencySnapshotConsensusState): F[Hash] =
-        HasherSelector[F].withCurrent(implicit h => state.facilitators.value.hash)
-
-      private def hashArtifact(artifact: CurrencySnapshotArtifact): F[Hash] =
-        HasherSelector[F].withCurrent(implicit h => artifact.hash)
-
-      private def createArtifact(
-        state: CurrencySnapshotConsensusState,
-        trigger: ConsensusTrigger,
-        events: Set[CurrencySnapshotEvent]
-      )(implicit hasher: Hasher[F]): F[(CurrencySnapshotArtifact, CurrencySnapshotContext, Set[CurrencySnapshotEvent])] =
-        consensusFns.createProposalArtifact(
-          state.key,
-          state.lastOutcome.finished.signedMajorityArtifact,
-          state.lastOutcome.finished.context,
-          hasher,
-          trigger,
-          events,
-          state.facilitators.value.toSet,
-          getGlobalSnapshotByOrdinal
-        )
-
-      private val selfId: PeerId = PeerId.fromPublic(keyPair.getPublic)
-
-      /** Spread proposal — only called by the leader. Uses direct push to all facilitators. */
-      private def spreadProposal(
-        state: CurrencySnapshotConsensusState,
-        key: CurrencySnapshotKey,
-        hash: Hash,
-        facilitatorsHash: Hash,
-        artifact: CurrencySnapshotArtifact,
-        lastSnapshotHash: Hash
-      ): F[Unit] = {
-        val declaration = ConsensusPeerDeclaration(key, Proposal(hash, facilitatorsHash, lastSnapshotHash))
-        val targets = state.facilitators.value.toSet
-
-        gossip.spreadDirect(declaration, targets) >>
-          gossip.spreadCommon(ConsensusArtifact(key, artifact))
-      }
-
-      private def spreadSignature(
-        state: CurrencySnapshotConsensusState,
-        key: CurrencySnapshotKey,
-        signature: Signature,
-        facilitatorsHash: Hash,
-        lastSnapshotHash: Hash
-      ): F[Unit] = {
-        val declaration = ConsensusPeerDeclaration(key, MajoritySignature(signature, facilitatorsHash, lastSnapshotHash))
-        gossip.spreadDirect(declaration, state.facilitators.value.toSet)
-      }
-
-      private def spreadBinarySignature(
-        state: CurrencySnapshotConsensusState,
-        key: CurrencySnapshotKey,
-        signature: Signature,
-        facilitatorsHash: Hash,
-        lastSnapshotHash: Hash
-      ): F[Unit] = {
-        val declaration = ConsensusPeerDeclaration(key, BinarySignature(signature, facilitatorsHash, lastSnapshotHash))
-        gossip.spreadDirect(declaration, state.facilitators.value.toSet)
-      }
-
-      private def persistAndGossip(
-        signedArtifact: Signed[CurrencySnapshotArtifact],
-        hashedBinary: Hashed[StateChannelSnapshotBinary],
-        state: CurrencySnapshotConsensusState,
-        context: CurrencySnapshotContext
-      )(implicit hasher: Hasher[F]): F[Unit] =
-        stateChannelSnapshotService.consume(
-          signedArtifact,
-          hashedBinary,
-          state.lastOutcome.facilitators.value,
-          context
-        ) >>
-          recordMetrics(signedArtifact, hashedBinary, context) >>
-          gossipForkInfo(gossip, signedArtifact) >>
-          notifyDataApplication(signedArtifact)
-
-      private def recordMetrics(
-        signed: Signed[CurrencySnapshotArtifact],
-        hashedBinary: Hashed[StateChannelSnapshotBinary],
-        context: CurrencySnapshotContext
-      ): F[Unit] = {
-        val metagraphTag: Metrics.TagSeq =
-          Seq((Metrics.unsafeLabelName("metagraph_address"), context.address.show))
-
-        // Blocks & transactions
-        val allTransactions = signed.blocks.toList.flatMap(_.block.transactions.toList)
-        val txCount = allTransactions.size
-        val txAmountTotal = allTransactions.map(_.amount.value.value).sum
-        val txFeeTotal = allTransactions.map(_.fee.value.value).sum
-
-        // Rewards
-        val rewardsCount = signed.rewards.size
-        val rewardsAmountTotal = signed.rewards.toList.map(_.amount.value.value).sum
-
-        // Tips
-        val activeTips = signed.tips.remainedActive.size + signed.blocks.size
-        val deprecatedTips = signed.tips.deprecated.size
-
-        // Extended fields
-        val messagesCount = signed.messages.map(_.size).getOrElse(0)
-        val globalSnapshotSyncsCount = signed.globalSnapshotSyncs.map(_.size).getOrElse(0)
-        val artifactsCount = signed.artifacts.map(_.size).getOrElse(0)
-
-        // Fee transactions
-        val feeTxList = signed.feeTransactions.map(_.toList).getOrElse(List.empty)
-        val feeTransactionsCount = feeTxList.size
-        val feeTransactionsAmountTotal = feeTxList.map(_.amount.value.value).sum
-
-        // AllowSpend
-        val allowSpendBlocks = signed.allowSpendBlocks.map(_.toList).getOrElse(List.empty)
-        val allowSpendBlocksCount = allowSpendBlocks.size
-        val allAllowSpends = allowSpendBlocks.flatMap(_.transactions.toList)
-        val allowSpendTxCount = allAllowSpends.size
-        val allowSpendAmountTotal = allAllowSpends.map(_.amount.value.value).sum
-        val allowSpendFeeTotal = allAllowSpends.map(_.fee.value.value).sum
-
-        // TokenLock
-        val tokenLockBlocks = signed.tokenLockBlocks.map(_.toList).getOrElse(List.empty)
-        val tokenLockBlocksCount = tokenLockBlocks.size
-        val allTokenLocks = tokenLockBlocks.flatMap(_.tokenLocks.toList)
-        val tokenLockTxCount = allTokenLocks.size
-        val tokenLockAmountTotal = allTokenLocks.map(_.amount.value.value).sum
-        val tokenLockFeeTotal = allTokenLocks.map(_.fee.value.value).sum
-
-        // Data application
-        val dataAppOnChainStateBytes = signed.dataApplication.map(_.onChainState.length.toLong).getOrElse(0L)
-        val dataAppBlocksCount = signed.dataApplication.map(_.blocks.size).getOrElse(0)
-        val dataAppBlocksTotalBytes = signed.dataApplication.map(_.blocks.map(_.length.toLong).sum).getOrElse(0L)
-
-        // Binary
-        val binaryContentBytes = hashedBinary.content.length.toLong
-        val binaryFee = hashedBinary.fee.value.value
-
-        Metrics[F].updateGauge("dag_currency_snapshot_ordinal", signed.ordinal.value) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_height", signed.height.value) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_signature_count", signed.proofs.size) >>
-          // Cumulative counters for value metrics (survive across scrapes unlike gauges)
-          Metrics[F].incrementCounterBy("dag_currency_snapshot_blocks_total", signed.blocks.size) >>
-          Metrics[F].incrementCounterBy("dag_currency_snapshot_transactions_total", txCount) >>
-          Metrics[F].incrementCounterBy("dag_currency_snapshot_transaction_amount_cumulative", txAmountTotal) >>
-          Metrics[F].incrementCounterBy("dag_currency_snapshot_transaction_fee_cumulative", txFeeTotal) >>
-          Metrics[F].incrementCounterBy("dag_currency_snapshot_rewards_amount_cumulative", rewardsAmountTotal) >>
-          Metrics[F].incrementCounterBy("dag_currency_snapshot_fee_transactions_amount_cumulative", feeTransactionsAmountTotal) >>
-          Metrics[F].incrementCounterBy("dag_currency_snapshot_allow_spend_amount_cumulative", allowSpendAmountTotal) >>
-          Metrics[F].incrementCounterBy("dag_currency_snapshot_allow_spend_fee_cumulative", allowSpendFeeTotal) >>
-          Metrics[F].incrementCounterBy("dag_currency_snapshot_token_lock_amount_cumulative", tokenLockAmountTotal) >>
-          Metrics[F].incrementCounterBy("dag_currency_snapshot_token_lock_fee_cumulative", tokenLockFeeTotal) >>
-          Metrics[F].incrementCounterBy("dag_currency_snapshot_binary_fee_cumulative", binaryFee) >>
-          // Blocks & transactions - counts and values
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_blocks_count", signed.blocks.size) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_transactions_count", txCount) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_transaction_amount_total", txAmountTotal) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_transaction_fee_total", txFeeTotal) >>
-          // Rewards - counts and values
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_rewards_count", rewardsCount) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_rewards_amount_total", rewardsAmountTotal) >>
-          // Tips
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_tips_count", activeTips, Seq(("tip_type", "active"))) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_tips_count", deprecatedTips, Seq(("tip_type", "deprecated"))) >>
-          // Extended fields
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_messages_count", messagesCount) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_global_snapshot_syncs_count", globalSnapshotSyncsCount) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_artifacts_count", artifactsCount) >>
-          // Fee transactions - counts and values
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_fee_transactions_count", feeTransactionsCount) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_fee_transactions_amount_total", feeTransactionsAmountTotal) >>
-          // AllowSpend - counts, amounts, fees
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_allow_spend_blocks_count", allowSpendBlocksCount) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_allow_spend_tx_count", allowSpendTxCount) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_allow_spend_amount_total", allowSpendAmountTotal) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_allow_spend_fee_total", allowSpendFeeTotal) >>
-          // TokenLock - counts, amounts, fees
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_token_lock_blocks_count", tokenLockBlocksCount) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_token_lock_tx_count", tokenLockTxCount) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_token_lock_amount_total", tokenLockAmountTotal) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_token_lock_fee_total", tokenLockFeeTotal) >>
-          // Data application sizes
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_data_app_onchain_state_bytes", dataAppOnChainStateBytes) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_data_app_blocks_count", dataAppBlocksCount) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_incremental_data_app_blocks_total_bytes", dataAppBlocksTotalBytes) >>
-          // Binary size and fee
-          Metrics[F].updateGauge("dag_currency_snapshot_binary_content_bytes", binaryContentBytes) >>
-          Metrics[F].updateGauge("dag_currency_snapshot_binary_fee", binaryFee)
-      }
-
-      private def notifyDataApplication(signedArtifact: Signed[CurrencySnapshotArtifact]): F[Unit] =
-        maybeDataApplication.traverse_ { da =>
-          HasherSelector[F].withCurrent(implicit h => signedArtifact.toHashed) >>= da.onSnapshotConsensusResult
-        }.handleErrorWith(logger.error(_)("Unhandled exception during onSnapshotConsensusResult"))
-
-      private def checkForkByLastSnapshotHash[A](declarations: SortedMap[PeerId, A], ownHash: Hash)(
-        implicit extract: A => Hash
-      ): F[Unit] =
-        recoverIfForking[F](ownHash, lastSnapshotHashObservationName, restartService, nodeStorage, leavingDelay)(
-          declarations.map { case (pid, decl) => (pid, extract(decl)) }
-        )
-
-      /** Skip facilitatorsHash fork check when transitioning from solo genesis (facilitators=1) to multi-node consensus. PeerQualityTracker
-        * penalty state is node-local, causing different facilitatorsHash values on the first multi-node round.
-        */
-      private def wasLastRoundSolo: F[Boolean] =
-        consensusStorage.getLastConsensusOutcome.map {
-          case Some(outcome) => outcome.facilitators.value.size <= 1
-          case None          => true
         }
-
-      private def checkForkByFacilitatorsHash[A](
-        declarations: SortedMap[PeerId, A],
-        ownHash: Hash
-      )(extractHash: A => Hash): F[Unit] =
-        recoverIfForking[F](ownHash, facilitatorsHashObservationName, restartService, nodeStorage, leavingDelay)(
-          declarations.map { case (pid, decl) => (pid, extractHash(decl)) }
-        )
-
-      private def checkForkByConsensusConfigHash(facilities: SortedMap[PeerId, Facility]): F[Unit] = {
-        val ownConfigHash = config.deterministicConfigHash
-        val peerConfigHashes = facilities.flatMap {
-          case (pid, f) => f.consensusConfigHash.map(pid -> _)
-        }
-        if (peerConfigHashes.nonEmpty)
-          recoverIfForking[F](ownConfigHash, consensusConfigHashObservationName, restartService, nodeStorage, leavingDelay)(
-            SortedMap.from(peerConfigHashes)
-          )
-        else Applicative[F].unit
-      }
-
-      private implicit val extractFacilityHash: Facility => Hash = _.lastSnapshotHash
-      private implicit val extractProposalHash: Proposal => Hash = _.lastSnapshotHash
-      private implicit val extractSignatureHash: MajoritySignature => Hash = _.lastSnapshotHash
-      private implicit val extractBinarySignatureHash: BinarySignature => Hash = _.lastSnapshotHash
-
-      private def clearTimeTriggerIfNeeded(trigger: ConsensusTrigger): F[Unit] =
-        Applicative[F].whenA(trigger === TimeTrigger)(consensusStorage.clearTimeTrigger)
-
-      private def recordProposalAffinity(allHashes: List[Hash], ownHash: Hash): F[Unit] =
-        Metrics[F].recordDistribution("dag_consensus_proposal_affinity", proposalAffinity(allHashes, ownHash))
-
-      private def logInvalidSignatures(key: CurrencySnapshotKey, total: Int, valid: Int): F[Unit] =
-        logger
-          .warn(s"Removed ${total - valid} invalid signatures for key=${key.show}, $valid valid remaining")
-          .whenA(total != valid)
-
-      private def logInvalidBinarySignatures(key: CurrencySnapshotKey, total: Int, valid: Int): F[Unit] =
-        logger
-          .warn(s"Removed ${total - valid} invalid binary signatures for key=${key.show}, $valid valid remaining")
-          .whenA(total != valid)
     }
 }

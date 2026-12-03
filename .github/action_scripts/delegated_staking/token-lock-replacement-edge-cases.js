@@ -125,6 +125,38 @@ const createTokenLockExpectError = async (account, urls, lockAmount, replaceRef,
 }
 
 /**
+ * Create a REPLACEMENT token lock, tolerating the dag-L1's MPT trailing the global L0.
+ *
+ * A dag-L1 validates token-lock replacements against its own MPT, which it syncs from
+ * global snapshots on a ~10s loop while GL0 finalizes ordinals ~20s apart, so the L1
+ * steadily trails GL0 by ~1 ordinal. Immediately after a lock is confirmed in GL0 state,
+ * posting its replacement can race ahead of the L1's MPT and be rejected at admission
+ * with NothingToReplace. The parent lock IS in global state -- this is pure propagation
+ * lag -- so retry across ordinal progressions until the L1 catches up. (testReplaceSameAmount
+ * / testReplaceLessAmount already apply this on their expected-error path; the success
+ * paths need the same tolerance.)
+ */
+const createReplacementTokenLock = (account, urls, lockAmount, replaceRef, replaceBalance) =>
+  withRetryOrdinal(
+    async () => {
+      try {
+        return await createTokenLock(account, urls, lockAmount, replaceRef, replaceBalance)
+      } catch (e) {
+        if (e.message && e.message.includes('NothingToReplace')) {
+          logWorkflow.info('Replacement parent not yet in L1 MPT, waiting for ordinal progression...')
+        }
+        throw e
+      }
+    },
+    {
+      globalL0Url: urls.globalL0Url,
+      name: 'createReplacementTokenLock',
+      maxOrdinalMisses: 10,
+      maxStalledChecks: 30,
+    },
+  )
+
+/**
  * Test 1: Replace with same amount (should fail)
  * Also sets up the initial token lock and stake for subsequent tests
  */
@@ -277,7 +309,7 @@ const testReplaceMinimumIncrease = async (urls, account, existingLockHash, exist
 
   const minIncrease = existingAmount + 1 // Minimum valid increase
   
-  const newLockHash = await createTokenLock(account, urls, minIncrease, existingLockHash, existingAmount)
+  const newLockHash = await createReplacementTokenLock(account, urls, minIncrease, existingLockHash, existingAmount)
   logWorkflow.info(`Created replacement with +1 datum: ${newLockHash}`)
 
   // Verify delegated stake updated using ordinal-aware retry
@@ -323,7 +355,7 @@ const testMultipleSequentialReplacements = async (urls, account, currentLockHash
     logWorkflow.info(`Sequential replacement ${i}: ${amount} -> ${newAmount}`)
     logWorkflow.info(`  Replacing lock: ${lockHash.substring(0, 16)}...`)
 
-    const newLockHash = await createTokenLock(account, urls, newAmount, lockHash, amount)
+    const newLockHash = await createReplacementTokenLock(account, urls, newAmount, lockHash, amount)
     logWorkflow.info(`  Created replacement ${i}: ${newLockHash.substring(0, 16)}...`)
 
     // Verify delegated stake updated using ordinal-aware retry
@@ -348,23 +380,13 @@ const testMultipleSequentialReplacements = async (urls, account, currentLockHash
     amount = newAmount
     logWorkflow.info(`  Sequential replacement ${i} verified ✓`)
     
-    // Wait for 2 ordinal progressions + L1 sync before next replacement.
-    // One progression isn't enough: GL0 has the new lock at ordinal N, but the
-    // global snapshot for N still needs to reach L1 and be processed before L1
-    // will accept a replacement referencing the new lock. Otherwise L1 returns
-    // NothingToReplace.
+    // Wait for ordinal progression + L1 sync before next replacement
     if (i < 3) {
-      logWorkflow.info('  Waiting for 2 ordinal progressions before next replacement...')
-      let startOrdinal = null
+      logWorkflow.info('  Waiting for ordinal progression before next replacement...')
       await withRetryOrdinal(
-        async ({ ordinal }) => {
-          if (startOrdinal === null) {
-            startOrdinal = ordinal
-            throw new Error(`Captured start ordinal: ${ordinal}`)
-          }
-          if (ordinal - startOrdinal < 2) {
-            throw new Error(`Waiting for 2 ordinal progressions from ${startOrdinal}: at ${ordinal}`)
-          }
+        async ({ ordinal, prevOrdinal }) => {
+          if (!prevOrdinal) throw new Error('Waiting for first ordinal')
+          if (ordinal - prevOrdinal < 1) throw new Error(`Waiting for ordinal progression: ${ordinal}`)
           return true
         },
         { globalL0Url: urls.globalL0Url, name: `waitBeforeReplacement${i + 1}`, maxOrdinalMisses: 10, maxStalledChecks: 30 }
@@ -427,10 +449,7 @@ const testReplaceWhileInWithdrawal = async (urls, account, nodeId) => {
   // - Token lock may still be active (replacement succeeds)
   // - Token lock may be removed (NothingToReplace)
   const activeTokenLocks = await getActiveTokenLocks(urls, account.address)
-  const isLockActive = activeTokenLocks.some(lock => {
-    // Compare by amount since we don't have direct hash access
-    return lock.amount === lockAmount
-  })
+  const isLockActive = activeTokenLocks.some(lock => lock.hash === lockHash)
   logWorkflow.info(`Token lock active status after withdrawal: ${isLockActive}`)
 
   const newAmount = lockAmount + 100000000000 // +1000 DAG
@@ -471,6 +490,83 @@ const testReplaceWhileInWithdrawal = async (urls, account, nodeId) => {
   logWorkflow.info('Test verified system behaves consistently with observed state')
 
   logWorkflow.info('---- End testReplaceWhileInWithdrawal ----')
+}
+
+/**
+ * Clean up all existing delegated stakes and token locks for an account.
+ *
+ * Withdraws all active stakes, waits for pending withdrawals to drain, then
+ * waits for the address's active token locks to drain. Stake withdrawal emits
+ * a TokenUnlock that eventually frees the underlying lock from currentTokenLocks,
+ * but the lock can persist in the validator's view past the point where pending
+ * withdrawals reach zero, so we must poll the locks endpoint independently.
+ *
+ * Without this, persistent clusters (e.g. the nightly E2E environment that
+ * reuses the same account hourly) accumulate locks until the address hits
+ * TooManyTokenLocksForAddress on the next createTokenLock.
+ */
+const cleanupExistingStakes = async (urls, account) => {
+  const response = await getAccountDelegatedStakes(urls, account.address)
+  const active = response.activeDelegatedStakes || []
+  const pending = response.pendingWithdrawals || []
+  const initialLocks = await getActiveTokenLocks(urls, account.address)
+
+  if (active.length === 0 && pending.length === 0 && initialLocks.length === 0) {
+    logWorkflow.info('No pre-existing stakes or token locks to clean up')
+    return
+  }
+
+  logWorkflow.info(
+    `Cleaning up ${active.length} active stakes, ${pending.length} pending withdrawals, ${initialLocks.length} token locks`
+  )
+
+  for (const stake of active) {
+    logWorkflow.info(`  Withdrawing stake ${stake.hash.substring(0, 16)}...`)
+    try {
+      await withdrawDelegatedStake(account, stake.hash)
+    } catch (e) {
+      // Stake may already be withdrawing from a prior interrupted run
+      if (e.message && e.message.includes('already')) {
+        logWorkflow.info(`  Stake already withdrawing, skipping`)
+      } else {
+        throw e
+      }
+    }
+  }
+
+  await withRetryOrdinal(
+    async () => {
+      const r = await getAccountDelegatedStakes(urls, account.address)
+      if (r.activeDelegatedStakes.length > 0)
+        throw new Error(`Still ${r.activeDelegatedStakes.length} active stakes`)
+      if (r.pendingWithdrawals.length > 0)
+        throw new Error(`Still ${r.pendingWithdrawals.length} pending withdrawals`)
+    },
+    {
+      globalL0Url: urls.globalL0Url,
+      name: 'cleanupExistingStakes:stakes',
+      maxOrdinalMisses: 60,
+      maxStalledChecks: 120,
+      interval: 5000,
+    },
+  )
+
+  await withRetryOrdinal(
+    async () => {
+      const locks = await getActiveTokenLocks(urls, account.address)
+      if (locks.length > 0)
+        throw new Error(`Still ${locks.length} active token locks`)
+    },
+    {
+      globalL0Url: urls.globalL0Url,
+      name: 'cleanupExistingStakes:tokenLocks',
+      maxOrdinalMisses: 60,
+      maxStalledChecks: 120,
+      interval: 5000,
+    },
+  )
+
+  logWorkflow.info('Pre-existing stakes and token locks cleaned up')
 }
 
 /**
@@ -532,59 +628,6 @@ const setupNodeParameters = async (urls) => {
 }
 
 /**
- * Clean up all existing delegated stakes for an account.
- * Withdraws all active stakes and waits for pending withdrawals to complete,
- * which automatically unlocks the associated token locks and returns balance.
- *
- * This prevents state accumulation across repeated runs on persistent clusters
- * (e.g. the nightly E2E environment where the same account is reused hourly).
- */
-const cleanupExistingStakes = async (urls, account) => {
-  const response = await getAccountDelegatedStakes(urls, account.address)
-  const active = response.activeDelegatedStakes || []
-  const pending = response.pendingWithdrawals || []
-
-  if (active.length === 0 && pending.length === 0) {
-    logWorkflow.info('No pre-existing stakes to clean up')
-    return
-  }
-
-  logWorkflow.info(`Cleaning up ${active.length} active stakes and ${pending.length} pending withdrawals`)
-
-  for (const stake of active) {
-    logWorkflow.info(`  Withdrawing stake ${stake.hash.substring(0, 16)}...`)
-    try {
-      await withdrawDelegatedStake(account, stake.hash)
-    } catch (e) {
-      // Stake may already be withdrawing from a prior interrupted run
-      if (e.message && e.message.includes('already')) {
-        logWorkflow.info(`  Stake already withdrawing, skipping`)
-      } else {
-        throw e
-      }
-    }
-  }
-
-  await withRetryOrdinal(
-    async () => {
-      const r = await getAccountDelegatedStakes(urls, account.address)
-      if (r.activeDelegatedStakes.length > 0)
-        throw new Error(`Still ${r.activeDelegatedStakes.length} active stakes`)
-      if (r.pendingWithdrawals.length > 0)
-        throw new Error(`Still ${r.pendingWithdrawals.length} pending withdrawals`)
-    },
-    {
-      globalL0Url: urls.globalL0Url,
-      name: 'cleanupExistingStakes',
-      maxOrdinalMisses: 60,
-      maxStalledChecks: 120,
-      interval: 5000,
-    },
-  )
-  logWorkflow.info('Pre-existing stakes cleaned up, token locks unlocked')
-}
-
-/**
  * Main test runner
  */
 const testTokenLockReplacementEdgeCases = async (urls) => {
@@ -627,16 +670,17 @@ const testTokenLockReplacementEdgeCases = async (urls) => {
     // the global snapshot for N needs to reach L1, and L1 needs to process it.
     // Two progressions guarantees the lock's snapshot has been accepted and L1 is current.
     logWorkflow.info('Waiting for 2 ordinal progressions before sequential replacements...')
-    let startOrdinal = null
+    // Compare against a FIXED baseline (first observed ordinal), not the previous
+    // poll: on slow networks the ordinal advances by exactly 1 between polls, so
+    // a consecutive-poll delta of 2 is unsatisfiable even though rounds progress.
+    let baselineOrdinal = null
     await withRetryOrdinal(
       async ({ ordinal }) => {
-        if (startOrdinal === null) {
-          startOrdinal = ordinal
-          throw new Error(`Captured start ordinal: ${ordinal}`)
+        if (baselineOrdinal === null) {
+          baselineOrdinal = ordinal
+          throw new Error('Waiting for first ordinal')
         }
-        if (ordinal - startOrdinal < 2) {
-          throw new Error(`Waiting for 2 ordinal progressions from ${startOrdinal}: at ${ordinal}`)
-        }
+        if (ordinal - baselineOrdinal < 2) throw new Error(`Waiting for 2 ordinal progressions: ${ordinal}`)
         return true
       },
       { globalL0Url: urls.globalL0Url, name: 'waitForLockPropagation', maxOrdinalMisses: 10, maxStalledChecks: 60 }
