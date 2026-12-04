@@ -122,7 +122,8 @@ lazy val commonSettings = Seq(
   scalafixOnCompile := !sys.env.contains("CI"),
   resolvers ++= List(
     Resolver.sonatypeRepo("snapshots")
-  )
+  ),
+  dependencyOverrides += Libraries.keypool
 )
 
 lazy val commonTestSettings = Seq(
@@ -334,6 +335,7 @@ lazy val shared = (project in file("modules/shared"))
       Libraries.http4sDsl,
       Libraries.http4sServer,
       Libraries.http4sClient,
+      Libraries.keypool,
       Libraries.http4sCirce,
       Libraries.circeFs2,
       Libraries.clickHouse,
