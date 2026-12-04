@@ -11,7 +11,7 @@ object Dependencies {
     // or re-compress Currency ancestry, so this is not a permanent v35 verifier dependency.
     val brotli4j = "1.12.0"
     val cats = "2.13.0"
-    val catsEffect = "3.6.3"
+    val catsEffect = "3.7.1"
     val catsRetry = "3.1.3"
     val circe = "0.14.15"
     val ciris = "3.11.1"
@@ -27,6 +27,7 @@ object Dependencies {
     val fs2Data = "1.6.0"
     val http4s = "0.23.33"
     val httpSigner = "0.1.2"
+    val keypool = "0.4.12"
     val log4cats = "2.7.1"
     val micrometer = "1.16.1"
     val monocle = "3.3.0"
@@ -123,6 +124,7 @@ object Dependencies {
     val http4sServer = http4s("ember-server")
     val http4sClient = http4s("ember-client")
     val http4sCirce = http4s("circe")
+    val keypool = "org.typelevel" %% "keypool" % V.keypool
 
     val httpSignerCore = "io.constellationnetwork" %% "http-request-signer-core" % V.httpSigner
     val httpSignerHttp4s = "io.constellationnetwork" %% "http4s-request-signer" % V.httpSigner
