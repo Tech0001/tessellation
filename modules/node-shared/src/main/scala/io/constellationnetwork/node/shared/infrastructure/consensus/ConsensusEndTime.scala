@@ -67,6 +67,34 @@ object ConsensusEndTime {
         }
     }
 
+  /** Select a fresh, uncarried v35 proposal's logical time inside the existing validator interval.
+    *
+    * `compute` remains the Facility-median strategy, including legacy/None behavior. Only the fresh v35 producer calls this helper; carried
+    * values retain their certified bytes. No clock or view is changed. BigInt arithmetic checks the strict lower bound before narrowing, so
+    * an exhausted or empty interval rejects rather than wrapping parent + 1. The validator remains the final authority.
+    */
+  def selectFreshV35(
+    candidate: Option[Long],
+    parentEndTime: Option[Long],
+    committedView: Long,
+    viewInterval: FiniteDuration,
+    maxRoundDuration: Option[FiniteDuration]
+  ): Either[String, Option[Long]] = {
+    val selected = (candidate, parentEndTime) match {
+      case (Some(value), Some(parent)) =>
+        val lower = BigInt(parent) + 1
+        val allowance =
+          BigInt(maxRoundDuration.getOrElse(viewInterval).toMillis) + BigInt(committedView.max(0L)) * BigInt(viewInterval.toMillis)
+        val upper = (BigInt(parent) + allowance).min(BigInt(Long.MaxValue))
+        if (lower > upper) Left("consensus_end_time_empty_proposal_interval")
+        else Right(Some(BigInt(value).max(lower).min(upper).toLong))
+      case _ => Right(candidate)
+    }
+    selected.flatMap { value =>
+      validateProposed(value, parentEndTime, committedView, viewInterval, maxRoundDuration).map(_ => value)
+    }
+  }
+
   /** Compute the round's `consensusEndTime` from the accepted Facility set.
     *
     * @param facilities

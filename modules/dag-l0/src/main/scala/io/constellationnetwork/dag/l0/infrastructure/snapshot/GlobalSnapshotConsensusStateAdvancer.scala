@@ -2231,16 +2231,28 @@ object GlobalSnapshotConsensusStateAdvancer {
           )
           freshProposedValueResult <-
             if (isLeader && !aborted && certifiedConsensusActive(state) && carriedCertifiedQc.isEmpty)
-              HasherSelector[F].withCurrent { implicit hasher =>
-                proposalValueFor(
-                  state,
-                  effectiveTrigger,
-                  ArtifactInfo(artifact, context, hash),
-                  baseLeaderProposal,
+              ConsensusEndTime
+                .selectFreshV35(
+                  state.outcomeEndTime,
+                  state.lastOutcome.recentRoundEndTimes.lastOption.map(_._2),
                   state.viewNumber.toLong,
-                  state.outcomeEndTime
-                ).map(_.map(_.some))
-              }
+                  config.viewInterval,
+                  config.maxRoundDuration
+                )
+                .fold(
+                  error => error.asLeft[Option[ProposalValue]].pure[F],
+                  endTime =>
+                    HasherSelector[F].withCurrent { implicit hasher =>
+                      proposalValueFor(
+                        state,
+                        effectiveTrigger,
+                        ArtifactInfo(artifact, context, hash),
+                        baseLeaderProposal,
+                        state.viewNumber.toLong,
+                        endTime
+                      ).map(_.map(_.some))
+                    }
+                )
             else none[ProposalValue].asRight[String].pure[F]
           certifiedProjectionError = freshProposedValueResult.swap.toOption
           freshProposedValue = freshProposedValueResult.toOption.flatten
